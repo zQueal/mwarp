@@ -87,7 +87,7 @@ Windows UDP readiness uses Winsock `select` with `WSAStartup`; POSIX uses `poll`
 zvm use 0.16.0
 zig build
 zig build test
-zig build -Dversion=0.3
+zig build -Dversion=0.4
 zig build -Dtarget=x86_64-windows.win7-gnu
 zig build -Dtarget=x86_64-linux-musl
 zig build -Dtarget=aarch64-macos-none

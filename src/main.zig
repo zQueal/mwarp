@@ -1004,11 +1004,10 @@ fn downloadSwarm(
         warn("connecting to peer {f}...\n", .{addr});
         var stream: ?Io.net.Stream = null;
         for (0..2) |_| {
-            // Zig 0.16 panics on connect timeout on both Windows and POSIX.
-            if (Io.net.IpAddress.connect(&addr, io, .{ .mode = .stream })) |s| {
+            if (connectTcp(io, addr, 5000) catch null) |s| {
                 stream = s;
                 break;
-            } else |_| {}
+            }
         }
         if (stream == null) warn("peer {f}: unreachable\n", .{addr});
         const s = stream orelse continue;
@@ -1277,6 +1276,51 @@ fn parseRelayAddr(io: Io, text: []const u8) !Io.net.IpAddress {
 fn resolveStun(io: Io, host: ?[]const u8, port: u16) !ice.StunResult {
     if (host) |h| return try ice.stunReflexive(io, h, port);
     return try ice.stunReflexiveDefault(io);
+}
+
+/// TCP connect with a short deadline on Linux; other platforms use the OS
+/// default (Zig 0.16 panics if a connect timeout is passed to std.Io).
+fn connectTcp(io: Io, addr: Io.net.IpAddress, timeout_ms: u32) !?Io.net.Stream {
+    if (builtin.os.tag != .linux) {
+        return try Io.net.IpAddress.connect(&addr, io, .{ .mode = .stream });
+    }
+    const linux = std.os.linux;
+    const family: i32 = if (addr == .ip4) linux.AF.INET else linux.AF.INET6;
+    const sock_res = linux.socket(@intCast(family), linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(sock_res) != .SUCCESS) return null;
+    const fd: i32 = @intCast(sock_res);
+    errdefer _ = linux.close(fd);
+
+    var sa: [28]u8 = @splat(0);
+    const sa_len: linux.socklen_t = switch (addr) {
+        .ip4 => |a| blk: {
+            std.mem.writeInt(u16, sa[0..2], @intCast(family), .native);
+            std.mem.writeInt(u16, sa[2..4], @byteSwap(a.port), .native);
+            @memcpy(sa[4..8], &a.bytes);
+            break :blk 16;
+        },
+        .ip6 => |a| blk: {
+            std.mem.writeInt(u16, sa[0..2], @intCast(family), .native);
+            std.mem.writeInt(u16, sa[2..4], @byteSwap(a.port), .native);
+            @memcpy(sa[8..24], &a.bytes);
+            break :blk 28;
+        },
+    };
+    const rc = linux.connect(fd, &sa, sa_len);
+    if (rc != 0 and rc != @intFromEnum(linux.E.INPROGRESS)) return null;
+
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+    const n = try std.posix.poll(&fds, @intCast(timeout_ms));
+    if (n == 0) return null;
+    var err_code: i32 = 0;
+    var len: linux.socklen_t = @sizeOf(i32);
+    _ = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, @ptrCast(&err_code), &len);
+    if (err_code != 0) return null;
+    // std.Io expects blocking fds; clear O_NONBLOCK after connect completes.
+    const flags = linux.fcntl(fd, linux.F.GETFL, 0);
+    const nb: u32 = @bitCast(linux.O{ .NONBLOCK = true });
+    _ = linux.fcntl(fd, linux.F.SETFL, (@as(u32, @intCast(flags)) & ~nb));
+    return .{ .socket = .{ .handle = @intCast(fd), .address = addr } };
 }
 
 const AnnouncerCtx = struct {
@@ -1699,12 +1743,8 @@ fn runGet(allocator: std.mem.Allocator, io: Io, opts: GetOpts) !void {
     else
         try Io.Dir.cwd().openDir(io, opts.out, .{ .iterate = true });
 
-    if (try downloadSwarm(allocator, io, peers, opts.token, out_dir, opts.do_resume)) |received| {
-        defer freeManifestFiles(allocator, received);
-        _ = announce(allocator, io, opts.tracker, &room, &hash_hex, 0, 0, "stopped") catch {};
-        return try finishGet(allocator, io, opts, received);
-    }
-
+    // Try direct UDP hole punching before TCP: a NAT'd TCP port stalls on SYN
+    // timeout for minutes, while ICE fails fast when it cannot punch through.
     if (opts.do_ice) {
         const candidate = try icePunch(allocator, io, opts.tracker, ice_room, &hash_hex, opts.stun_host, opts.stun_port);
         if (candidate) |session| {
@@ -1714,6 +1754,11 @@ fn runGet(allocator: std.mem.Allocator, io: Io, opts: GetOpts) !void {
             _ = announce(allocator, io, opts.tracker, &room, &hash_hex, 0, 0, "stopped") catch {};
             return try finishGet(allocator, io, opts, received);
         }
+    }
+    if (try downloadSwarm(allocator, io, peers, opts.token, out_dir, opts.do_resume)) |received| {
+        defer freeManifestFiles(allocator, received);
+        _ = announce(allocator, io, opts.tracker, &room, &hash_hex, 0, 0, "stopped") catch {};
+        return try finishGet(allocator, io, opts, received);
     }
     if (opts.relay_addr) |raddr| {
         warn("connecting via relay {f}...\n", .{raddr});
