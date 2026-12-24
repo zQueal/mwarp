@@ -62,9 +62,26 @@ pub fn stunReflexive(io: Io, stun_host: []const u8, stun_port: u16) !StunResult 
 }
 
 pub const default_stun_servers = [_][]const u8{
-    "74.125.137.127:19302", // stun.l.google.com
-    "74.125.137.128:19302", // stun1.l.google.com
-    "162.159.200.1:3478", // stun.cloudflare.com
+    // DNS-free IPs from the always-online-stun public list; mixed ports and
+    // providers so a blocked UDP port or host does not disable ICE entirely.
+    "74.125.250.129:19302", // stun.l.google.com
+    "162.159.207.0:3478", // stun.cloudflare.com
+    "46.225.95.169:443", // stun.nextcloud.com (firewall-friendly port)
+    "143.198.60.79:3478", // stun.signalwire.com
+    "176.31.202.28:3478", // stun.linphone.org
+    "192.76.120.66:3478", // stun.telnyx.com
+    "34.74.124.204:3478", // stun.moonlight-stream.org
+    "212.227.67.33:3478", // stun.gmx.net
+    "212.227.67.34:3478", // stun.1und1.de
+    "207.38.82.134:3478", // stun.epygi.com
+    "51.15.210.80:3478", // stun.framasoft.org
+    "217.0.0.249:3478", // stun.t-online.de
+    "78.111.72.53:3478", // stun.simlar.org
+    "81.187.30.115:3478", // stun.aa.net.uk
+    "140.82.11.253:3478", // stun.nanocosmos.de
+    "142.93.228.31:3478", // relay.webwormhole.io
+    "185.39.86.17:3478", // stun.rockenstein.de
+    "204.197.144.2:3478", // stun.labs.net
 };
 
 fn parseIpPort(spec: []const u8) Io.net.IpAddress {
@@ -73,22 +90,26 @@ fn parseIpPort(spec: []const u8) Io.net.IpAddress {
     return ip4((Io.net.Ip4Address.parse(spec[0..idx], 0) catch unreachable).bytes, port);
 }
 
-fn reflexiveFromSocket(io: Io, u: udp.Udp, server: Io.net.IpAddress) ?MappedAddr {
+fn reflexiveFromSocket(io: Io, u: udp.Udp, server: Io.net.IpAddress) !MappedAddr {
     var req = [_]u8{ 0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42 } ++ ([_]u8{0} ** 12);
     io.random(req[8..20]);
     var buf: [512]u8 = undefined;
     for (0..2) |_| {
-        u.send(&server, &req) catch continue;
-        const msg = u.recvTimeout(&buf, 600) catch continue;
-        if (parseXorMappedAddress(msg.data)) |m| return m;
+        try u.send(&server, &req);
+        if (u.recvTimeout(&buf, 400)) |msg| {
+            if (parseXorMappedAddress(msg.data)) |m| return m;
+        } else |err| {
+            if (err != error.Timeout) return err;
+        }
     }
-    return null;
+    return error.StunFailed;
 }
 
 pub fn stunReflexiveDefault(io: Io) !StunResult {
     for (default_stun_servers, 0..) |spec, i| {
         const u = try udp.Udp.bind(io, 0);
-        const first = reflexiveFromSocket(io, u, parseIpPort(spec)) orelse {
+        const first = reflexiveFromSocket(io, u, parseIpPort(spec)) catch |err| {
+            std.debug.print("STUN {s}: {s}\n", .{ spec, @errorName(err) });
             u.close();
             continue;
         };
@@ -96,7 +117,7 @@ pub fn stunReflexiveDefault(io: Io) !StunResult {
         if (i + 1 < default_stun_servers.len) {
             if (reflexiveFromSocket(io, u, parseIpPort(default_stun_servers[i + 1]))) |second| {
                 symmetric = second.port != first.port;
-            }
+            } else |_| {}
         }
         return .{ .addr = ip4(first.ip, first.port), .u = u, .symmetric = symmetric };
     }
@@ -106,18 +127,8 @@ pub fn stunReflexiveDefault(io: Io) !StunResult {
 fn stunFrom(io: Io, server: Io.net.IpAddress) !StunResult {
     const u = try udp.Udp.bind(io, 0);
     errdefer u.close();
-    var req = [_]u8{ 0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42 } ++ ([_]u8{0} ** 12);
-    io.random(req[8..20]);
-    var buf: [512]u8 = undefined;
-    for (0..3) |_| {
-        try u.send(&server, &req);
-        const msg = u.recvTimeout(&buf, 600) catch continue;
-        if (parseXorMappedAddress(msg.data)) |mapped| {
-            return .{ .addr = ip4(mapped.ip, mapped.port), .u = u };
-        }
-    }
-    u.close();
-    return error.StunFailed;
+    const mapped = try reflexiveFromSocket(io, u, server);
+    return .{ .addr = ip4(mapped.ip, mapped.port), .u = u };
 }
 
 // ---------------------------------------------------------------------------

@@ -1004,13 +1004,8 @@ fn downloadSwarm(
         warn("connecting to peer {f}...\n", .{addr});
         var stream: ?Io.net.Stream = null;
         for (0..2) |_| {
-            const opts = Io.net.IpAddress.ConnectOptions{
-                .mode = .stream,
-                .timeout = if (builtin.os.tag == .windows) .none else .{
-                    .duration = .{ .raw = .{ .nanoseconds = 5 * std.time.ns_per_ms }, .clock = .awake },
-                },
-            };
-            if (Io.net.IpAddress.connect(&addr, io, opts)) |s| {
+            // Zig 0.16 panics on connect timeout on both Windows and POSIX.
+            if (Io.net.IpAddress.connect(&addr, io, .{ .mode = .stream })) |s| {
                 stream = s;
                 break;
             } else |_| {}
