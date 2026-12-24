@@ -9,6 +9,7 @@ const dht = @import("dht.zig");
 const ice = @import("ice.zig");
 const udp = @import("udp.zig");
 const relay = @import("relay.zig");
+const build_options = @import("build_options");
 
 const token_len = 16;
 const chunk_len = 64 * 1024;
@@ -16,7 +17,6 @@ const tag_len = Aead.tag_length;
 const max_manifest_len = 8 * 1024 * 1024;
 const end_marker: u8 = 'M';
 const default_tracker = "https://privtracker.com";
-const default_stun_host = "stun.l.google.com";
 const default_stun_port: u16 = 19302;
 
 var stop_requested = std.atomic.Value(bool).init(false);
@@ -35,7 +35,7 @@ extern "kernel32" fn SetConsoleCtrlHandler(
 ) callconv(.winapi) std.os.windows.BOOL;
 
 fn winCtrlHandler(_: u32) callconv(.winapi) std.os.windows.BOOL {
-    stop_requested.store(true, .seq_cst);
+    std.process.exit(130);
     return .TRUE;
 }
 
@@ -46,8 +46,15 @@ fn installSignalHandlers() void {
         const posix = std.posix;
         const Sig = @TypeOf(posix.SIG.INT);
         const handler = struct {
-            fn onSignal(_: Sig) callconv(.c) void {
-                stop_requested.store(true, .seq_cst);
+            fn onSignal(sig: Sig) callconv(.c) void {
+                const code: i32 = if (sig == posix.SIG.INT) 130 else 143;
+                // Async-signal-safe immediate exit: blocking std.Io syscalls retry
+                // on EINTR and never observe our atomic flag.
+                if (builtin.os.tag == .linux) {
+                    std.os.linux.exit_group(code);
+                } else {
+                    std.c._exit(code);
+                }
             }
         }.onSignal;
         const act = posix.Sigaction{
@@ -80,6 +87,7 @@ fn usage() void {
         \\mwarp - direct encrypted file transfer over BitTorrent rendezvous
         \\
         \\Usage:
+        \\  mwarp --version
         \\  mwarp send [--seed] [--no-nat] [--no-dht] [--no-ice] [--port N]
         \\             [--tracker URL] [--stun HOST:PORT] [--relay HOST:PORT]
         \\             <file-or-dir>...
@@ -162,9 +170,12 @@ const Announce = struct {
     interval: u32 = 240,
     peers_buf: [2048]u8 = undefined,
     peers_len: usize = 0,
+    peers6_buf: [2048]u8 = undefined,
+    peers6_len: usize = 0,
+    external_ip: ?[4]u8 = null,
 
-    fn peers(self: *const Announce) []const u8 {
-        return self.peers_buf[0..self.peers_len];
+    fn compactPeers(self: *const Announce, allocator: std.mem.Allocator) ![]Io.net.IpAddress {
+        return try parseCompactPeers(self.peers_buf[0..self.peers_len], self.peers6_buf[0..self.peers6_len], allocator);
     }
 };
 
@@ -217,17 +228,33 @@ fn parseAnnounce(data: []const u8) !Announce {
             out.peers_len = v.str.len;
         }
     }
+    if (dht.findDictValue(data, "peers6")) |v| {
+        if (v == .str and v.str.len <= out.peers6_buf.len) {
+            @memcpy(out.peers6_buf[0..v.str.len], v.str);
+            out.peers6_len = v.str.len;
+        }
+    }
+    if (dht.findDictValue(data, "external ip")) |v| {
+        if (v == .str and v.str.len == 4) out.external_ip = v.str[0..4].*;
+    }
     return out;
 }
 
-fn compactPeers(data: []const u8, allocator: std.mem.Allocator) ![]std.Io.net.IpAddress {
-    if (data.len % 6 != 0) return error.InvalidPeers;
+fn parseCompactPeers(data4: []const u8, data6: []const u8, allocator: std.mem.Allocator) ![]Io.net.IpAddress {
+    if (data4.len % 6 != 0 or data6.len % 18 != 0) return error.InvalidPeers;
     var out: std.ArrayList(Io.net.IpAddress) = .empty;
     var pos: usize = 0;
-    while (pos < data.len) : (pos += 6) {
+    while (pos < data4.len) : (pos += 6) {
         try out.append(allocator, .{ .ip4 = .{
-            .bytes = data[pos..][0..4].*,
-            .port = std.mem.readInt(u16, data[pos + 4 ..][0..2], .big),
+            .bytes = data4[pos..][0..4].*,
+            .port = std.mem.readInt(u16, data4[pos + 4 ..][0..2], .big),
+        } });
+    }
+    pos = 0;
+    while (pos < data6.len) : (pos += 18) {
+        try out.append(allocator, .{ .ip6 = .{
+            .bytes = data6[pos..][0..16].*,
+            .port = std.mem.readInt(u16, data6[pos + 16 ..][0..2], .big),
         } });
     }
     return out.toOwnedSlice(allocator);
@@ -974,13 +1001,21 @@ fn downloadSwarm(
         live.deinit(allocator);
     }
     for (peers[0..@min(peers.len, 32)]) |addr| {
+        warn("connecting to peer {f}...\n", .{addr});
         var stream: ?Io.net.Stream = null;
         for (0..2) |_| {
-            if (Io.net.IpAddress.connect(&addr, io, .{ .mode = .stream })) |s| {
+            const opts = Io.net.IpAddress.ConnectOptions{
+                .mode = .stream,
+                .timeout = if (builtin.os.tag == .windows) .none else .{
+                    .duration = .{ .raw = .{ .nanoseconds = 5 * std.time.ns_per_ms }, .clock = .awake },
+                },
+            };
+            if (Io.net.IpAddress.connect(&addr, io, opts)) |s| {
                 stream = s;
                 break;
             } else |_| {}
         }
+        if (stream == null) warn("peer {f}: unreachable\n", .{addr});
         const s = stream orelse continue;
         if (manifest == null) {
             const link = try Link.initTcp(allocator, io, s);
@@ -1066,6 +1101,11 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const cmd = argv[0];
+    if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) {
+        var line: [64]u8 = undefined;
+        writeStdout(try std.fmt.bufPrint(&line, "mwarp {s}\n", .{build_options.version}));
+        return;
+    }
     if (std.mem.eql(u8, cmd, "send")) {
         var seed = false;
         var do_nat = true;
@@ -1073,7 +1113,7 @@ pub fn main(init: std.process.Init) !void {
         var do_ice = true;
         var port: u16 = 0;
         var tracker: []const u8 = default_tracker;
-        var stun_host: []const u8 = default_stun_host;
+        var stun_host: ?[]const u8 = null;
         var stun_port: u16 = default_stun_port;
         var relay_addr: ?Io.net.IpAddress = null;
         var paths: std.ArrayList([]const u8) = .empty;
@@ -1137,7 +1177,7 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "get")) {
         var out: []const u8 = ".";
         var tracker: []const u8 = default_tracker;
-        var stun_host: []const u8 = default_stun_host;
+        var stun_host: ?[]const u8 = null;
         var stun_port: u16 = default_stun_port;
         var relay_addr: ?Io.net.IpAddress = null;
         var port: u16 = 0;
@@ -1239,6 +1279,11 @@ fn parseRelayAddr(io: Io, text: []const u8) !Io.net.IpAddress {
     return try Io.net.IpAddress.resolve(io, hp.host, hp.port);
 }
 
+fn resolveStun(io: Io, host: ?[]const u8, port: u16) !ice.StunResult {
+    if (host) |h| return try ice.stunReflexive(io, h, port);
+    return try ice.stunReflexiveDefault(io);
+}
+
 const AnnouncerCtx = struct {
     io: Io,
     allocator: std.mem.Allocator,
@@ -1257,7 +1302,7 @@ const ServeCtx = struct {
     allocator: std.mem.Allocator,
     io: Io,
     tracker: []const u8,
-    stun_host: []const u8,
+    stun_host: ?[]const u8,
     stun_port: u16,
     relay_addr: ?Io.net.IpAddress,
     port_req: u16,
@@ -1290,6 +1335,9 @@ fn serveLoop(opts: ServeCtx) !void {
     var server = try Io.net.IpAddress.listen(&addr, io, .{});
     defer server.deinit(io);
     const port = server.socket.address.getPort();
+    var addr6 = Io.net.IpAddress{ .ip6 = .unspecified(port) };
+    var server6: ?Io.net.Server = Io.net.IpAddress.listen(&addr6, io, .{}) catch null;
+    defer if (server6) |*s6| s6.deinit(io);
 
     var mapping: ?*nat.Mapping = null;
     defer if (mapping) |m| {
@@ -1301,6 +1349,8 @@ fn serveLoop(opts: ServeCtx) !void {
             mapping = try allocator.create(nat.Mapping);
             mapping.?.* = m;
             warn("NAT mapped port {d} -> external {d} ({s})\n", .{ port, m.external_port, if (m.kind == .nat_pmp) "NAT-PMP" else "UPnP" });
+        } else {
+            warn("NAT port mapping failed (no UPnP/NAT-PMP): forward TCP port {d} or use --relay\n", .{port});
         }
     }
 
@@ -1316,22 +1366,30 @@ fn serveLoop(opts: ServeCtx) !void {
     var ice_sock: ?udp.Udp = null;
     defer if (ice_sock) |*s| s.close();
     if (opts.do_ice) {
-        if (ice.stunReflexive(io, opts.stun_host, opts.stun_port)) |r| {
-            ice_sock = null; // ownership moves to the ICE listener thread
-            ice_ice_port = r.addr.getPort();
-            warn("ICE candidate port {d}\n", .{ice_ice_port});
-            const listener_ctx = IceListenerCtx{
-                .io = io,
-                .allocator = allocator,
-                .u = r.u,
-                .token = token_bytes,
-                .files = files,
-            };
-            const lt = try std.Thread.spawn(.{}, iceListener, .{listener_ctx});
-            lt.detach();
+        if (resolveStun(io, opts.stun_host, opts.stun_port)) |r| {
+            if (r.symmetric) {
+                r.u.close();
+                warn("Symmetric NAT detected: direct hole punching unavailable; use IPv6 or --port forward\n", .{});
+            } else {
+                ice_sock = null; // ownership moves to the ICE listener thread
+                ice_ice_port = r.addr.getPort();
+                warn("ICE candidate {f}\n", .{r.addr});
+                const listener_ctx = IceListenerCtx{
+                    .io = io,
+                    .allocator = allocator,
+                    .u = r.u,
+                    .token = token_bytes,
+                    .files = files,
+                };
+                const lt = try std.Thread.spawn(.{}, iceListener, .{listener_ctx});
+                lt.detach();
+            }
         } else |err| {
             warn("STUN unavailable ({s}), ICE disabled\n", .{@errorName(err)});
         }
+    }
+    if (!opts.do_nat) {
+        warn("NAT port mapping disabled: forward TCP port {d} or use --relay\n", .{port});
     }
     if (opts.relay_addr) |raddr| {
         const rctx = RelayListenerCtx{
@@ -1346,6 +1404,9 @@ fn serveLoop(opts: ServeCtx) !void {
     }
 
     const first = try announce(allocator, io, opts.tracker, &room, &hash_hex, port, total, if (opts.completed_event) "completed" else "started");
+    if (first.external_ip) |ip| {
+        warn("tracker sees you as {d}.{d}.{d}.{d}:{d}\n", .{ ip[0], ip[1], ip[2], ip[3], port });
+    }
     defer if (!opts.seed) {
         _ = announce(allocator, io, opts.tracker, &room, &hash_hex, port, total, "stopped") catch {};
         if (ice_ice_port != 0) _ = announce(allocator, io, opts.tracker, ice_room, &hash_hex, ice_ice_port, total, "stopped") catch {};
@@ -1370,6 +1431,25 @@ fn serveLoop(opts: ServeCtx) !void {
     };
     const thread = try std.Thread.spawn(.{}, announcerLoop, .{ctx});
     thread.detach();
+
+    if (server6) |s6| {
+        const c6 = Accept6Ctx{
+            .io = io,
+            .allocator = allocator,
+            .server = s6,
+            .token = token_bytes,
+            .files = files,
+            .seed = opts.seed,
+            .tracker = opts.tracker,
+            .room = room,
+            .hash_hex = hash_hex,
+            .port = port,
+            .total = total,
+        };
+        const t6 = try std.Thread.spawn(.{}, accept6Loop, .{c6});
+        t6.detach();
+        warn("IPv6 listener on port {d}\n", .{port});
+    }
 
     var code_line: [80]u8 = undefined;
     if (opts.print_code) writeStdout(try std.fmt.bufPrint(&code_line, "transfer code: {s}\n", .{code}));
@@ -1398,6 +1478,44 @@ fn serveLoop(opts: ServeCtx) !void {
         } else |err| {
             warn("transfer failed: {s}\n", .{@errorName(err)});
             if (!opts.seed) return err;
+        }
+    }
+}
+
+const Accept6Ctx = struct {
+    io: Io,
+    allocator: std.mem.Allocator,
+    server: Io.net.Server,
+    token: [token_len]u8,
+    files: []const FileEntry,
+    seed: bool,
+    tracker: []const u8,
+    room: [token_len * 2]u8,
+    hash_hex: [40]u8,
+    port: u16,
+    total: u64,
+};
+
+fn accept6Loop(ctx: Accept6Ctx) void {
+    var server = ctx.server;
+    while (!stop_requested.load(.seq_cst)) {
+        const stream = server.accept(ctx.io) catch |err| {
+            warn("IPv6 accept failed: {s}\n", .{@errorName(err)});
+            continue;
+        };
+        const link = Link.initTcp(ctx.allocator, ctx.io, stream) catch {
+            stream.close(ctx.io);
+            continue;
+        };
+        if (serveOne(ctx.allocator, link, ctx.token, ctx.files)) |_| {
+            warn("IPv6 transfer complete\n", .{});
+            if (!ctx.seed) {
+                _ = announce(ctx.allocator, ctx.io, ctx.tracker, &ctx.room, &ctx.hash_hex, ctx.port, ctx.total, "stopped") catch {};
+                std.process.exit(0);
+            }
+        } else |err| {
+            warn("IPv6 transfer failed: {s}\n", .{@errorName(err)});
+            if (!ctx.seed) std.process.exit(1);
         }
     }
 }
@@ -1511,7 +1629,7 @@ fn announcerLoop(ctx: AnnouncerCtx) void {
 
 const GetOpts = struct {
     tracker: []const u8,
-    stun_host: []const u8,
+    stun_host: ?[]const u8,
     stun_port: u16,
     relay_addr: ?Io.net.IpAddress,
     out: []const u8,
@@ -1567,7 +1685,7 @@ fn runGet(allocator: std.mem.Allocator, io: Io, opts: GetOpts) !void {
     const hash_hex = infoHashHex(opts.token);
     const hash_bytes = infoHashBytes(opts.token);
     var resp = try announce(allocator, io, opts.tracker, &room, &hash_hex, 0, 1, "started");
-    var peers = try compactPeers(resp.peers(), allocator);
+    var peers = try resp.compactPeers(allocator);
     defer allocator.free(peers);
 
     if (peers.len == 0 and opts.do_dht) {
@@ -1656,26 +1774,32 @@ fn icePunch(
     tracker: []const u8,
     ice_room: []const u8,
     hash_hex: []const u8,
-    stun_host: []const u8,
+    stun_host: ?[]const u8,
     stun_port: u16,
 ) !?*ice.Session {
     const resp = announce(allocator, io, tracker, ice_room, hash_hex, 0, 1, "started") catch return null;
-    const peers = try compactPeers(resp.peers(), allocator);
-    defer allocator.free(peers);
-    if (peers.len == 0) return null;
-    const local = ice.stunReflexive(io, stun_host, stun_port) catch |err| {
+    const all_peers = try resp.compactPeers(allocator);
+    defer allocator.free(all_peers);
+    var peers: std.ArrayList(Io.net.IpAddress) = .empty;
+    defer peers.deinit(allocator);
+    for (all_peers) |p| {
+        if (p == .ip4) try peers.append(allocator, p);
+    }
+    if (peers.items.len == 0) return null;
+    const peer_list = peers.items;
+    const local = resolveStun(io, stun_host, stun_port) catch |err| {
         warn("STUN unavailable ({s}), ICE disabled\n", .{@errorName(err)});
         return null;
     };
     const punch = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 1 };
-    for (peers[0..@min(peers.len, 5)]) |target| {
+    for (peer_list[0..@min(peer_list.len, 5)]) |target| {
         warn("punching ICE candidate {f}...\n", .{target});
         for (0..3) |_| {
             local.u.send(&target, &punch) catch {};
             std.Io.sleep(io, .{ .nanoseconds = 100 * std.time.ns_per_ms }, .awake) catch {};
         }
     }
-    return try ice.Session.init(io, allocator, local.u, peers[0]);
+    return try ice.Session.init(io, allocator, local.u, peer_list[0]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1702,7 +1826,18 @@ test "bencode announce parsing" {
     const sample = "d8:completei1e10:incompletei1e8:intervali180e5:peers6:\x7f\x00\x00\x01\x1a\xe1e";
     const a = try parseAnnounce(sample);
     try std.testing.expectEqual(180, a.interval);
-    try std.testing.expectEqual([_]u8{ 127, 0, 0, 1, 0x1a, 0xe1 }, a.peers()[0..6].*);
+    const peers = try a.compactPeers(std.testing.allocator);
+    defer std.testing.allocator.free(peers);
+    try std.testing.expectEqual(1, peers.len);
+    try std.testing.expectEqual([_]u8{ 127, 0, 0, 1 }, peers[0].ip4.bytes);
+    try std.testing.expectEqual(6881, peers[0].ip4.port);
+
+    const sample6 = "d8:intervali120e6:peers618:" ++ ("\x00" ** 15) ++ "\x01\x1a\xe1e";
+    const b = try parseAnnounce(sample6);
+    const peers6 = try b.compactPeers(std.testing.allocator);
+    defer std.testing.allocator.free(peers6);
+    try std.testing.expectEqual(1, peers6.len);
+    try std.testing.expectEqual(6881, peers6[0].ip6.port);
 }
 
 test "manifest, chunk mapping, and request round trip" {

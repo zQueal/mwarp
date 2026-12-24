@@ -20,7 +20,9 @@ fn ip4(bytes: [4]u8, port: u16) Io.net.IpAddress {
 // STUN Binding Request (RFC 5389), XOR-MAPPED-ADDRESS / MAPPED-ADDRESS.
 // ---------------------------------------------------------------------------
 
-fn parseXorMappedAddress(resp: []const u8) ?struct { ip: [4]u8, port: u16 } {
+const MappedAddr = struct { ip: [4]u8, port: u16 };
+
+fn parseXorMappedAddress(resp: []const u8) ?MappedAddr {
     if (resp.len < 20) return null;
     const type_field = std.mem.readInt(u16, resp[0..2], .big);
     if (type_field != 0x0101) return null;
@@ -52,8 +54,56 @@ fn parseXorMappedAddress(resp: []const u8) ?struct { ip: [4]u8, port: u16 } {
     return null;
 }
 
-pub fn stunReflexive(io: Io, stun_host: []const u8, stun_port: u16) !struct { addr: Io.net.IpAddress, u: udp.Udp } {
+pub const StunResult = struct { addr: Io.net.IpAddress, u: udp.Udp, symmetric: bool = false };
+
+pub fn stunReflexive(io: Io, stun_host: []const u8, stun_port: u16) !StunResult {
     const server = try Io.net.IpAddress.resolve(io, stun_host, stun_port);
+    return try stunFrom(io, server);
+}
+
+pub const default_stun_servers = [_][]const u8{
+    "74.125.137.127:19302", // stun.l.google.com
+    "74.125.137.128:19302", // stun1.l.google.com
+    "162.159.200.1:3478", // stun.cloudflare.com
+};
+
+fn parseIpPort(spec: []const u8) Io.net.IpAddress {
+    const idx = std.mem.lastIndexOfScalar(u8, spec, ':').?;
+    const port = std.fmt.parseInt(u16, spec[idx + 1 ..], 10) catch unreachable;
+    return ip4((Io.net.Ip4Address.parse(spec[0..idx], 0) catch unreachable).bytes, port);
+}
+
+fn reflexiveFromSocket(io: Io, u: udp.Udp, server: Io.net.IpAddress) ?MappedAddr {
+    var req = [_]u8{ 0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42 } ++ ([_]u8{0} ** 12);
+    io.random(req[8..20]);
+    var buf: [512]u8 = undefined;
+    for (0..2) |_| {
+        u.send(&server, &req) catch continue;
+        const msg = u.recvTimeout(&buf, 600) catch continue;
+        if (parseXorMappedAddress(msg.data)) |m| return m;
+    }
+    return null;
+}
+
+pub fn stunReflexiveDefault(io: Io) !StunResult {
+    for (default_stun_servers, 0..) |spec, i| {
+        const u = try udp.Udp.bind(io, 0);
+        const first = reflexiveFromSocket(io, u, parseIpPort(spec)) orelse {
+            u.close();
+            continue;
+        };
+        var symmetric = false;
+        if (i + 1 < default_stun_servers.len) {
+            if (reflexiveFromSocket(io, u, parseIpPort(default_stun_servers[i + 1]))) |second| {
+                symmetric = second.port != first.port;
+            }
+        }
+        return .{ .addr = ip4(first.ip, first.port), .u = u, .symmetric = symmetric };
+    }
+    return error.StunFailed;
+}
+
+fn stunFrom(io: Io, server: Io.net.IpAddress) !StunResult {
     const u = try udp.Udp.bind(io, 0);
     errdefer u.close();
     var req = [_]u8{ 0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42 } ++ ([_]u8{0} ** 12);

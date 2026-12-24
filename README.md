@@ -7,6 +7,7 @@ Built with **Zig 0.16.0**, stdlib only (zero dependencies).
 ## Usage
 
 ```sh
+mwarp --version
 mwarp send file.zip file2.zip
 mwarp send folder/
 mwarp send --seed folder/
@@ -25,7 +26,7 @@ Common options (both subcommands):
 | `--port N` | Bind a fixed TCP listening port (useful with manual port forwarding). |
 | `--out DIR` | `get` only: write received files into an existing directory. |
 | `--tracker URL` | Use a custom tracker base URL (default `https://privtracker.com`). Must serve `/{room}/announce` with BitTorrent compact-peer responses. |
-| `--stun HOST:PORT` | Override the STUN server (default `stun.l.google.com:19302`). |
+| `--stun HOST:PORT` | Override the STUN server (default: hardcoded public STUN IPs, no DNS required). |
 | `--relay HOST:PORT` | Use a self-hosted `mwarp relay` server for symmetric-NAT peers. |
 | `--no-nat`, `--no-dht`, `--no-ice` | Disable automatic NAT port mapping, DHT fallback, or ICE hole punching. |
 
@@ -40,14 +41,15 @@ File arguments land directly in the receiver's output directory (`file.zip` → 
 2. A deterministic 20-byte `info_hash` is derived from the code. Sender announces to `https://privtracker.com/<room>/announce` and listens on a TCP port.
 3. Receiver announces with the same code, gets up to 30 peers from the tracker, and connects to the **entire reachable swarm**. The manifest comes from one peer, then all missing 64 KiB chunks are distributed round-robin across every connected peer in parallel; failed chunks are retried on remaining rounds. If the tracker has no peers, it falls back to BitTorrent DHT (`get_peers` against public bootstrap nodes, bounded iterative lookup).
 4. Both sides do an ephemeral X25519 key exchange; the session key is `HKDF-SHA256(salt=code, ikm=ECDH)` (forward secrecy). Ephemeral secrets are wiped immediately.
-5. Sender streams one encrypted manifest (relative paths, sizes, resume offsets), then all file bytes concatenated as 64 KiB ChaCha20-Poly1305 frames with monotonic counter nonces, then an end marker. Every byte including filenames is authenticated.
-6. Default mode: sender sends `event=stopped` and exits. **No seeding by default.** `--seed` keeps `send` or `get` alive until killed, re-announcing periodically and cleaning up the NAT mapping on signal.
-7. NAT traversal: automatic NAT-PMP or UPnP IGD port mapping on startup; if TCP fails, STUN-based UDP hole punching (ICE-lite) carries the same encrypted stream over a reliable UDP session (selective-repeat ARQ, window 16). For symmetric NAT, both sides pass `--relay HOST:PORT` pointing at a self-hosted `mwarp relay` (optional TURN-like UDP relay; sees only ciphertext, IPs, and the token).
+5. Sender streams one encrypted manifest (relative paths and sizes), then the requested 64 KiB chunk frames `[file_idx, offset, len, data]` as ChaCha20-Poly1305 records with monotonic counter nonces, then an end marker. Every byte including filenames is authenticated.
+6. Default mode: sender sends `event=stopped` and exits. **No seeding by default.** `--seed` keeps `send` or `get` alive until killed. `Ctrl+C` / `SIGTERM` exits immediately on all platforms (`_exit`/`exit_group`/`RtlExitUserProcess`), since blocking `std.Io` syscalls retry on `EINTR`.
+7. Dual-stack IPv4/IPv6 listeners: mwarp announces the same port for both families and parses PrivTracker `peers` and `peers6`. Global IPv6 connects directly with no NAT traversal.
+8. NAT traversal: automatic NAT-PMP or UPnP IGD port mapping on startup; if TCP fails, STUN-based UDP hole punching (ICE-lite) carries the same encrypted stream over a reliable UDP session (selective-repeat ARQ, window 16). Default STUN uses hardcoded IPs (no DNS dependency) and probes two servers to detect symmetric NAT. For symmetric NAT without IPv6, both sides can optionally use `--relay HOST:PORT` pointing at a self-hosted `mwarp relay` (sees only ciphertext, IPs, and the token).
 
 ## Multiple files and failures
 
-- One TCP (or reliable UDP) connection and one tracker announce for the whole transfer. 1200+ files tested; manifest is ~50 bytes/file (8 MiB cap).
-- Receiver writes `<name>.mwarp-part` and atomically renames on completion. On any error (bad AEAD tag, disconnect, read/write failure), partial files are deleted and the process exits non-zero; completed files stay.
+- One TCP (or reliable UDP) connection per chosen peer and one tracker announce for the whole transfer. 1200+ files tested; manifest is ~50 bytes/file (8 MiB cap).
+- Receiver writes `<name>.mwarp-part` plus a per-chunk SHA-256 sidecar `<name>.mwarp-part.sha`, and atomically renames on completion. On any error (bad AEAD tag, disconnect, read/write failure), completed files stay and partial files remain for `--resume`.
 - `--resume` sends only chunk indexes already verified in `<name>.mwarp-part` (hashed in `<name>.mwarp-part.sha`); verified chunks are skipped across the swarm and corrupted chunks are re-downloaded. Unrelated files in `--out` are never reported to the sender; already-renamed final files are re-downloaded on resume.
 - No general retry between transfers. With `--seed`, simply re-run `mwarp get <code>`; otherwise re-run `mwarp send` (new code).
 
@@ -65,17 +67,18 @@ File arguments land directly in the receiver's output directory (`file.zip` → 
 Verified cross-compilation on Zig 0.16.0 for:
 
 - Windows 7 (`x86_64-windows.win7-gnu`), Windows 10/11 (`x86_64-windows.win10_cu-gnu`)
-- Linux (`x86_64-linux-gnu`)
-- macOS (`x86_64-macos`, `aarch64-macos`)
+- Linux (`x86_64-linux-musl`, `x86-linux-musl` static; `x86_64-linux-gnu` also works)
+- macOS (`x86_64-macos-none`, `aarch64-macos-none`)
+- 32-bit x86 builds: `x86-windows.win7-gnu` and `x86-linux-musl`. macOS has no 32-bit x86 target; its second architecture is Apple Silicon (`arm64`).
 
-Windows UDP readiness uses Winsock `select` with `WSAStartup`; POSIX uses `O_NONBLOCK`. Signal handling uses `SetConsoleCtrlHandler` (Windows) and `SIGINT`/`SIGTERM` (POSIX).
+Windows UDP readiness uses Winsock `select` with `WSAStartup`; POSIX uses `poll` with `O_NONBLOCK`. Signal handling uses `SetConsoleCtrlHandler` (Windows) and `SIGINT`/`SIGTERM` (POSIX).
 
 ## Limitations
 
-- ICE-lite direct punching works with cone NATs; symmetric NAT requires `--relay` (self-host `mwarp relay` on a public host) or manual `--port` forwarding. ICE and relay fallback serve one UDP peer per `send` invocation; TCP serves repeated peers under `--seed`.
+- ICE-lite direct punching works with cone NATs; symmetric NAT without global IPv6 cannot be reached directly and requires `--relay` or manual `--port` forwarding — mwarp detects and reports symmetric NAT. ICE and relay fallback serve one UDP peer per `send` invocation; TCP serves repeated peers under `--seed`.
+- Immediate `Ctrl+C` / `SIGTERM` exit means `--seed` does not send `event=stopped` or unmap NAT-PMP on interrupt; PrivTracker expires the peer within 16 minutes and NAT mappings expire by lease.
 - DHT uses BEP 5 `get_peers`/`announce_peer` with our own info_hash derivation; other BitTorrent clients cannot participate in a mwarp swarm.
 - DHT/STUN require outbound UDP internet access; failures are logged and TCP + PrivTracker continue.
-- `--seed` installs a signal handler for clean shutdown; a hard kill (`SIGKILL`/Task Manager) still lets PrivTracker expire the peer within 16 minutes.
 - NAT-PMP mapping refresh occurs on the announcer tick; router UPnP implementations vary.
 
 ## Build & test
@@ -84,7 +87,8 @@ Windows UDP readiness uses Winsock `select` with `WSAStartup`; POSIX uses `O_NON
 zvm use 0.16.0
 zig build
 zig build test
+zig build -Dversion=0.2
 zig build -Dtarget=x86_64-windows.win7-gnu
-zig build -Dtarget=x86_64-linux-gnu
-zig build -Dtarget=aarch64-macos
+zig build -Dtarget=x86_64-linux-musl
+zig build -Dtarget=aarch64-macos-none
 ```
