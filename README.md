@@ -37,7 +37,7 @@ File arguments land directly in the receiver's output directory (`file.zip` → 
 
 ## How it works
 
-1. 128 bits of OS randomness produce the transfer code (`XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX`). The code is both the rendezvous capability and part of the key derivation; it is generated fresh per send and never logged.
+1. 128 bits of OS randomness produce the transfer code (`XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX`). When STUN succeeds, a masked 6-byte ICE reflexive `IP:port` is appended as a final 12-hex-character group so the receiver punches to the sender's exact UDP mapping even when TCP/HTTP and UDP egress use different public IPs. The code is both the rendezvous capability and part of the key derivation; it is generated fresh per send and never logged.
 2. A deterministic 20-byte `info_hash` is derived from the code. Sender announces to `https://privtracker.com/<room>/announce` and listens on a TCP port.
 3. Receiver announces with the same code, gets up to 30 peers from the tracker, and connects to the **entire reachable swarm**. The manifest comes from one peer, then all missing 64 KiB chunks are distributed round-robin across every connected peer in parallel; failed chunks are retried on remaining rounds. If the tracker has no peers, it falls back to BitTorrent DHT (`get_peers` against public bootstrap nodes, bounded iterative lookup).
 4. Both sides do an ephemeral X25519 key exchange; the session key is `HKDF-SHA256(salt=code, ikm=ECDH)` (forward secrecy). Ephemeral secrets are wiped immediately.
@@ -87,7 +87,7 @@ Windows UDP readiness uses Winsock `select` with `WSAStartup`; POSIX uses `poll`
 zvm use 0.16.0
 zig build
 zig build test
-zig build -Dversion=0.4
+zig build -Dversion=0.5
 zig build -Dtarget=x86_64-windows.win7-gnu
 zig build -Dtarget=x86_64-linux-musl
 zig build -Dtarget=aarch64-macos-none

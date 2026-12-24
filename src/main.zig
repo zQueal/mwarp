@@ -109,8 +109,18 @@ fn usage() void {
 // Transfer token: 128 bits of OS randomness, printed as 8-8-8-8 lowercase hex.
 // ---------------------------------------------------------------------------
 
-fn formatToken(token: [token_len]u8, out: *[35]u8) []const u8 {
+const ParsedToken = struct { token: [token_len]u8, ice: ?[6]u8 = null };
+
+fn iceMask(token: [token_len]u8) [6]u8 {
+    var digest: [32]u8 = undefined;
+    const input = "mwarp-ice:" ++ token;
+    std.crypto.hash.sha2.Sha256.hash(input[0..], &digest, .{});
+    return digest[0..6].*;
+}
+
+fn formatToken(token: [token_len]u8, candidate: ?[6]u8, out: *[48]u8) []const u8 {
     const hex = "0123456789abcdef";
+    const mask = iceMask(token);
     var p: usize = 0;
     for (token, 0..) |b, i| {
         if (i != 0 and i % 4 == 0) {
@@ -121,11 +131,21 @@ fn formatToken(token: [token_len]u8, out: *[35]u8) []const u8 {
         out[p + 1] = hex[b & 0x0f];
         p += 2;
     }
+    if (candidate) |c| {
+        out[p] = '-';
+        p += 1;
+        for (c, 0..) |b, i| {
+            const v = b ^ mask[i];
+            out[p] = hex[v >> 4];
+            out[p + 1] = hex[v & 0x0f];
+            p += 2;
+        }
+    }
     return out[0..p];
 }
 
-fn parseToken(text: []const u8) ![token_len]u8 {
-    var hex_buf: [token_len * 2]u8 = undefined;
+fn parseToken(text: []const u8) !ParsedToken {
+    var hex_buf: [(token_len + 6) * 2]u8 = undefined;
     var n: usize = 0;
     for (text) |c| {
         if (c == '-') continue;
@@ -136,10 +156,19 @@ fn parseToken(text: []const u8) ![token_len]u8 {
         };
         n += 1;
     }
-    if (n != hex_buf.len) return error.InvalidToken;
+    if (n != token_len * 2 and n != (token_len + 6) * 2) return error.InvalidToken;
     var token: [token_len]u8 = undefined;
-    _ = try std.fmt.hexToBytes(&token, &hex_buf);
-    return token;
+    _ = try std.fmt.hexToBytes(&token, hex_buf[0 .. token_len * 2]);
+    var out = ParsedToken{ .token = token };
+    if (n == (token_len + 6) * 2) {
+        var enc: [6]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&enc, hex_buf[token_len * 2 ..]);
+        const mask = iceMask(token);
+        var decoded: [6]u8 = undefined;
+        for (enc, 0..) |b, i| decoded[i] = b ^ mask[i];
+        out.ice = decoded;
+    }
+    return out;
 }
 
 fn infoHashBytes(token: [token_len]u8) [20]u8 {
@@ -1221,7 +1250,7 @@ pub fn main(init: std.process.Init) !void {
                 return error.InvalidArguments;
             }
         }
-        const token = parseToken(code orelse {
+        const parsed = parseToken(code orelse {
             usage();
             return error.InvalidArguments;
         }) catch |err| {
@@ -1240,7 +1269,8 @@ pub fn main(init: std.process.Init) !void {
             .do_dht = do_dht,
             .do_ice = do_ice,
             .do_resume = do_resume,
-            .token = token,
+            .token = parsed.token,
+            .ice_candidate = parsed.ice,
         });
     } else if (std.mem.eql(u8, cmd, "relay")) {
         var port: u16 = relay.default_port;
@@ -1362,8 +1392,8 @@ fn serveLoop(opts: ServeCtx) !void {
     const token_bytes = opts.token;
     const files = opts.files;
     const total = opts.total;
-    var code_buf: [35]u8 = undefined;
-    const code = formatToken(token_bytes, &code_buf);
+    var code_buf: [48]u8 = undefined;
+    var ice_candidate: ?[6]u8 = null;
     const room = roomFromToken(token_bytes);
     var ice_room_buf: [token_len * 2 + 4]u8 = undefined;
     const ice_room = iceRoomFromRoom(&room, &ice_room_buf);
@@ -1413,6 +1443,15 @@ fn serveLoop(opts: ServeCtx) !void {
                 ice_sock = null; // ownership moves to the ICE listener thread
                 ice_ice_port = r.addr.getPort();
                 warn("ICE candidate {f}\n", .{r.addr});
+                ice_candidate = switch (r.addr) {
+                    .ip4 => |a| blk: {
+                        var c: [6]u8 = undefined;
+                        c[0..4].* = a.bytes;
+                        std.mem.writeInt(u16, c[4..6], a.port, .big);
+                        break :blk c;
+                    },
+                    else => null,
+                };
                 const listener_ctx = IceListenerCtx{
                     .io = io,
                     .allocator = allocator,
@@ -1491,6 +1530,7 @@ fn serveLoop(opts: ServeCtx) !void {
     }
 
     var code_line: [80]u8 = undefined;
+    const code = formatToken(token_bytes, ice_candidate, &code_buf);
     if (opts.print_code) writeStdout(try std.fmt.bufPrint(&code_line, "transfer code: {s}\n", .{code}));
     warn("sharing {d} file(s), {d} bytes on port {d}{s}\n", .{
         files.len, total, port, if (opts.seed) " (seeding)" else "",
@@ -1679,6 +1719,7 @@ const GetOpts = struct {
     do_ice: bool,
     do_resume: bool,
     token: [token_len]u8,
+    ice_candidate: ?[6]u8 = null,
 };
 
 fn finishGet(allocator: std.mem.Allocator, io: Io, opts: GetOpts, received: []const ManifestFile) !void {
@@ -1746,7 +1787,7 @@ fn runGet(allocator: std.mem.Allocator, io: Io, opts: GetOpts) !void {
     // Try direct UDP hole punching before TCP: a NAT'd TCP port stalls on SYN
     // timeout for minutes, while ICE fails fast when it cannot punch through.
     if (opts.do_ice) {
-        const candidate = try icePunch(allocator, io, opts.tracker, ice_room, &hash_hex, opts.stun_host, opts.stun_port);
+        const candidate = try icePunch(allocator, io, opts.tracker, ice_room, &hash_hex, opts.stun_host, opts.stun_port, opts.ice_candidate);
         if (candidate) |session| {
             const link = try Link.initIce(allocator, io, session);
             const received = try receiveSingleLink(allocator, link, opts.token, out_dir, opts.do_resume);
@@ -1816,12 +1857,19 @@ fn icePunch(
     hash_hex: []const u8,
     stun_host: ?[]const u8,
     stun_port: u16,
+    extra: ?[6]u8,
 ) !?*ice.Session {
     const resp = announce(allocator, io, tracker, ice_room, hash_hex, 0, 1, "started") catch return null;
     const all_peers = try resp.compactPeers(allocator);
     defer allocator.free(all_peers);
     var peers: std.ArrayList(Io.net.IpAddress) = .empty;
     defer peers.deinit(allocator);
+    if (extra) |c| {
+        try peers.append(allocator, .{ .ip4 = .{
+            .bytes = c[0..4].*,
+            .port = std.mem.readInt(u16, c[4..6], .big),
+        } });
+    }
     for (all_peers) |p| {
         if (p == .ip4) try peers.append(allocator, p);
     }
@@ -1855,11 +1903,17 @@ test {
 
 test "token round trip and info hash" {
     const token = [_]u8{0xde} ** token_len;
-    var buf: [35]u8 = undefined;
-    const code = formatToken(token, &buf);
+    var buf: [48]u8 = undefined;
+    const code = formatToken(token, null, &buf);
     try std.testing.expectEqualStrings("dededede-dededede-dededede-dededede", code);
-    try std.testing.expectEqual(token, try parseToken("DEDEDEDE-DEDEDEDE-DEDEDEDE-DEDEDEDE"));
-    try std.testing.expectEqual(infoHashHex(token), infoHashHex(try parseToken(code)));
+    try std.testing.expectEqual(token, (try parseToken("DEDEDEDE-DEDEDEDE-DEDEDEDE-DEDEDEDE")).token);
+    try std.testing.expectEqual(infoHashHex(token), infoHashHex((try parseToken(code)).token));
+
+    const cand = [_]u8{ 56, 98, 47, 7, 0xf9, 0x78 };
+    const ice_code = formatToken(token, cand, &buf);
+    const parsed = try parseToken(ice_code);
+    try std.testing.expectEqual(token, parsed.token);
+    try std.testing.expectEqual(cand, parsed.ice.?);
 }
 
 test "bencode announce parsing" {
