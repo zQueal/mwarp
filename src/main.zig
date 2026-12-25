@@ -908,6 +908,22 @@ fn receiveSession(
 
     var buf: [chunk_len]u8 = undefined;
     const nchunks = totalChunks(manifest);
+    var total_bytes: u64 = 0;
+    for (manifest) |f| total_bytes += f.size;
+    var received_bytes: u64 = 0;
+    if (done) |d| {
+        for (manifest, 0..) |f, i| {
+            const n: usize = @intCast(fileChunks(f.size));
+            for (0..n) |k| {
+                const g = globalChunkIndex(manifest, i, k);
+                if (g < d.len and d[@intCast(g)]) {
+                    received_bytes += @min(@as(u64, chunk_len), f.size - @as(u64, k) * chunk_len);
+                }
+            }
+        }
+    }
+    var last_report = udp.nowMs(ch.link.io);
+    var last_bytes = received_bytes;
     var g: u64 = 0;
     while (g < nchunks) : (g += 1) {
         if (g % req.peer_count != req.peer_idx or isSkipped(req.skip, g)) continue;
@@ -926,6 +942,17 @@ fn receiveSession(
         if (done) |d| {
             if (g >= d.len) return error.InvalidChunk;
             d[@intCast(g)] = true;
+        }
+        received_bytes += len;
+        const now = udp.nowMs(ch.link.io);
+        if (now - last_report >= 1000) {
+            const dt: f64 = @floatFromInt(@max(@as(i64, 1), now - last_report));
+            const total_f: f64 = @floatFromInt(@max(@as(u64, 1), total_bytes));
+            const recv_f: f64 = @floatFromInt(received_bytes);
+            const speed_mib = @as(f64, @floatFromInt(received_bytes - last_bytes)) / (dt / 1000.0) / (1024.0 * 1024.0);
+            warn("progress: {d:.1}/{d:.1} MiB ({d:.1}%) {d:.2} MiB/s\n", .{ recv_f / (1024.0 * 1024.0), total_f / (1024.0 * 1024.0), recv_f * 100.0 / total_f, speed_mib });
+            last_report = now;
+            last_bytes = received_bytes;
         }
     }
     var marker: [1]u8 = undefined;

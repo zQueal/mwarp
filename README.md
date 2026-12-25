@@ -44,7 +44,7 @@ File arguments land directly in the receiver's output directory (`file.zip` → 
 5. Sender streams one encrypted manifest (relative paths and sizes), then the requested 64 KiB chunk frames `[file_idx, offset, len, data]` as ChaCha20-Poly1305 records with monotonic counter nonces, then an end marker. Every byte including filenames is authenticated.
 6. Default mode: sender sends `event=stopped` and exits. **No seeding by default.** `--seed` keeps `send` or `get` alive until killed. `Ctrl+C` / `SIGTERM` exits immediately on all platforms (`_exit`/`exit_group`/`RtlExitUserProcess`), since blocking `std.Io` syscalls retry on `EINTR`.
 7. Dual-stack IPv4/IPv6 listeners: mwarp announces the same port for both families and parses PrivTracker `peers` and `peers6`. Global IPv6 connects directly with no NAT traversal.
-8. NAT traversal: automatic NAT-PMP or UPnP IGD port mapping on startup; UDP hole punching runs first and carries the same encrypted stream over a reliable UDP session (selective-repeat ARQ, window 32). Default STUN uses hardcoded IPs (no DNS dependency) and probes two servers to detect symmetric NAT. Punching is bidirectional (full-ICE style): the receiver publishes its reflexive port in the tracker's `-ice` room and punches for several seconds, while the sender polls that room and punches back from its STUN socket, opening restricted-cone NATs on both sides. The receiver learns the sender's actual source mapping from incoming packets (handles symmetric NAT when one peer has a public address). For symmetric NAT without IPv6, both sides can optionally use `--relay HOST:PORT` pointing at a self-hosted `mwarp relay` (sees only ciphertext, IPs, and the token).
+8. NAT traversal: automatic NAT-PMP or UPnP IGD port mapping on startup; UDP hole punching runs first and carries the same encrypted stream over a reliable UDP session (selective-repeat ARQ, 1400-byte payloads, window 128, 100 ms retransmit, 4 MiB socket buffers). Default STUN uses hardcoded IPs (no DNS dependency) and probes two servers to detect symmetric NAT. Punching is bidirectional (full-ICE style): the receiver publishes its reflexive port in the tracker's `-ice` room and punches for several seconds, while the sender polls that room and punches back from its STUN socket, opening restricted-cone NATs on both sides. The receiver learns the sender's actual source mapping from incoming packets (handles symmetric NAT when one peer has a public address). For symmetric NAT without IPv6, both sides can optionally use `--relay HOST:PORT` pointing at a self-hosted `mwarp relay` (sees only ciphertext, IPs, and the token).
 
 ## Multiple files and failures
 
@@ -52,6 +52,7 @@ File arguments land directly in the receiver's output directory (`file.zip` → 
 - Receiver writes `<name>.mwarp-part` plus a per-chunk SHA-256 sidecar `<name>.mwarp-part.sha`, and atomically renames on completion. On any error (bad AEAD tag, disconnect, read/write failure), completed files stay and partial files remain for `--resume`.
 - `--resume` sends only chunk indexes already verified in `<name>.mwarp-part` (hashed in `<name>.mwarp-part.sha`); verified chunks are skipped across the swarm and corrupted chunks are re-downloaded. Unrelated files in `--out` are never reported to the sender; already-renamed final files are re-downloaded on resume.
 - No general retry between transfers. With `--seed`, simply re-run `mwarp get <code>`; otherwise re-run `mwarp send` (new code).
+- Receiver prints a progress line once per second during ICE/TCP transfers: `progress: <received>/<total> MiB (<pct>%) <speed> MiB/s`.
 
 ## Security model
 
@@ -87,7 +88,7 @@ Windows UDP readiness uses Winsock `select` with `WSAStartup`; POSIX uses `poll`
 zvm use 0.16.0
 zig build
 zig build test
-zig build -Dversion=0.8
+zig build -Dversion=0.9
 zig build -Dtarget=x86_64-windows.win7-gnu
 zig build -Dtarget=x86_64-linux-musl
 zig build -Dtarget=aarch64-macos-none

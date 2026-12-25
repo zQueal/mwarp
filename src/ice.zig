@@ -4,10 +4,11 @@ const Allocator = std.mem.Allocator;
 const udp = @import("udp.zig");
 const relay = @import("relay.zig");
 
-const mtu_payload: usize = 1200;
-const window: usize = 32;
-const retransmit_ms: i64 = 200;
-const max_wait_ms: i64 = 8000;
+const mtu_payload: usize = 1400;
+const window: usize = 128;
+const reorder_size: usize = 256;
+const retransmit_ms: i64 = 100;
+const max_wait_ms: i64 = 15000;
 
 const flag_ack: u8 = 1;
 const flag_fin: u8 = 2;
@@ -155,8 +156,8 @@ pub const Session = struct {
     next_seq: u32 = 0,
     slots: [window]Slot = undefined,
     recv_expected: u32 = 0,
-    reorder: [64]?[]u8 = [_]?[]u8{null} ** 64,
-    reorder_seqs: [64]u32 = [_]u32{0} ** 64,
+    reorder: [reorder_size]?[]u8 = [_]?[]u8{null} ** reorder_size,
+    reorder_seqs: [reorder_size]u32 = [_]u32{0} ** reorder_size,
     pending: std.ArrayList(u8) = .empty,
     recv_buf: [2048]u8 = undefined,
     fin_recv: bool = false,
@@ -269,6 +270,7 @@ pub const Session = struct {
             }
             const h = decodeHeader(wire) orelse continue;
             if ((h.flags & flag_punch) != 0) continue;
+            if ((h.flags & flag_ack) == 0) self.last_progress_ms = udp.nowMs(self.io);
             const peer = self.peer.?;
             if (self.relay_addr != null or msg.from.eql(&peer)) self.onAck(h.ack);
             if ((h.flags & flag_ack) != 0) continue;
@@ -280,7 +282,7 @@ pub const Session = struct {
                 try self.sendPacket(0, flag_ack, &.{});
                 // Drain buffered out-of-order segments.
                 while (true) {
-                    const slot_idx = self.recv_expected % 64;
+                    const slot_idx = self.recv_expected % reorder_size;
                     const data = self.reorder[slot_idx] orelse break;
                     if (self.reorder_seqs[slot_idx] != self.recv_expected) break;
                     self.reorder[slot_idx] = null;
@@ -290,8 +292,8 @@ pub const Session = struct {
                     self.last_progress_ms = udp.nowMs(self.io);
                     try self.sendPacket(0, flag_ack, &.{});
                 }
-            } else if (seqBefore(self.recv_expected, h.seq) and h.seq -% self.recv_expected < 64) {
-                const idx = h.seq % 64;
+            } else if (seqBefore(self.recv_expected, h.seq) and h.seq -% self.recv_expected < reorder_size) {
+                const idx = h.seq % reorder_size;
                 if (self.reorder[idx]) |old| self.allocator.free(old);
                 self.reorder[idx] = try self.allocator.dupe(u8, h.payload);
                 self.reorder_seqs[idx] = h.seq;
@@ -360,7 +362,7 @@ pub const Session = struct {
             }
             try self.retransmit();
             if (udp.nowMs(self.io) - self.last_progress_ms > max_wait_ms) return error.UdpTransferTimeout;
-            try self.pump(10);
+            try self.pump(4);
         }
     }
 

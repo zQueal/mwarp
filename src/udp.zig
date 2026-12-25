@@ -47,6 +47,7 @@ const ws2 = struct {
     extern "ws2_32" fn getsockname(s: usize, addr: *SockAddrIn, len: *c_int) callconv(.winapi) c_int;
     extern "ws2_32" fn sendto(s: usize, buf: [*]const u8, len: c_int, flags: c_int, dest: *const SockAddrIn, destlen: c_int) callconv(.winapi) c_int;
     extern "ws2_32" fn recvfrom(s: usize, buf: [*]u8, len: c_int, flags: c_int, from: *SockAddrIn, fromlen: *c_int) callconv(.winapi) c_int;
+    extern "ws2_32" fn setsockopt(s: usize, level: c_int, optname: c_int, optval: [*]const u8, optlen: c_int) callconv(.winapi) c_int;
     extern "ws2_32" fn closesocket(s: usize) callconv(.winapi) c_int;
 };
 
@@ -83,6 +84,9 @@ pub const Udp = struct {
             errdefer _ = ws2.closesocket(s);
             var one: u32 = 1;
             _ = ws2.ioctlsocket(s, FIONBIO, &one);
+            var buf_sz: c_int = 4 * 1024 * 1024;
+            _ = ws2.setsockopt(s, 0xffff, 0x1002, @ptrCast(&buf_sz), @sizeOf(c_int)); // SO_RCVBUF
+            _ = ws2.setsockopt(s, 0xffff, 0x1001, @ptrCast(&buf_sz), @sizeOf(c_int)); // SO_SNDBUF
             var sa = SockAddrIn{ .family = 2, .port = @byteSwap(port), .addr = .{ 0, 0, 0, 0 } };
             if (ws2.bind(s, &sa, @sizeOf(SockAddrIn)) != 0) return error.AddressInUse;
             var out = SockAddrIn{ .family = 2, .port = 0, .addr = .{ 0, 0, 0, 0 } };
@@ -97,6 +101,9 @@ pub const Udp = struct {
             const flags = std.os.linux.fcntl(sock.handle, std.c.F.GETFL, 0);
             const nb: u32 = @bitCast(std.posix.O{ .NONBLOCK = true });
             _ = std.os.linux.fcntl(sock.handle, std.c.F.SETFL, flags | @as(usize, nb));
+            const sz: u32 = 4 * 1024 * 1024;
+            std.posix.setsockopt(sock.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&sz)) catch {};
+            std.posix.setsockopt(sock.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&sz)) catch {};
         } else {
             const flags = std.c.fcntl(sock.handle, std.c.F.GETFL, @as(c_int, 0));
             const nb: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
