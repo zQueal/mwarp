@@ -1663,7 +1663,7 @@ fn iceListener(ctx: IceListenerCtx) void {
         return;
     };
     const deadline = udp.nowMs(ctx.io) + 30 * 60_000;
-    const punch = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const punch = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, ice.flag_punch };
     var last_poll: i64 = 0;
     var peers: std.ArrayList(Io.net.IpAddress) = .empty;
     defer peers.deinit(ctx.allocator);
@@ -1929,18 +1929,30 @@ fn icePunch(
     };
     // Publish our reflexive port so the sender can punch toward us too.
     _ = announce(allocator, io, tracker, ice_room, hash_hex, local.addr.getPort(), 1, "started") catch {};
-    const punch = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const punch = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, ice.flag_punch };
     const targets = peer_list[0..@min(peer_list.len, 5)];
     for (targets) |target| warn("punching ICE candidate {f}...\n", .{target});
     // Keep punching for a few seconds: the sender needs a tracker poll to
     // learn our candidate and start its own checks (full-ICE behaviour).
-    for (0..20) |_| {
+    // Also learn the sender's actual source address from its punch packets:
+    // if its NAT allocates a different port toward us than toward STUN
+    // (symmetric NAT), that observed address is the only reachable mapping.
+    var observed: ?Io.net.IpAddress = null;
+    var buf: [64]u8 = undefined;
+    for (0..40) |_| {
         for (targets) |target| {
             local.u.send(&target, &punch) catch {};
         }
-        std.Io.sleep(io, .{ .nanoseconds = 150 * std.time.ns_per_ms }, .awake) catch {};
+        if (local.u.recvTimeout(&buf, 80)) |msg| {
+            if (msg.data.len >= 9) {
+                observed = msg.from;
+                local.u.send(&msg.from, &punch) catch {};
+                break;
+            }
+        } else |_| {}
     }
-    return try ice.Session.init(io, allocator, local.u, peer_list[0]);
+    if (observed) |src| warn("peer reachable at {f} (NAT mapping learned)\n", .{src});
+    return try ice.Session.init(io, allocator, local.u, observed orelse peer_list[0]);
 }
 
 // ---------------------------------------------------------------------------

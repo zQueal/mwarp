@@ -5,12 +5,13 @@ const udp = @import("udp.zig");
 const relay = @import("relay.zig");
 
 const mtu_payload: usize = 1200;
-const window: usize = 16;
-const retransmit_ms: i64 = 250;
+const window: usize = 32;
+const retransmit_ms: i64 = 200;
 const max_wait_ms: i64 = 8000;
 
 const flag_ack: u8 = 1;
 const flag_fin: u8 = 2;
+pub const flag_punch: u8 = 4;
 
 fn ip4(bytes: [4]u8, port: u16) Io.net.IpAddress {
     return .{ .ip4 = .{ .bytes = bytes, .port = port } };
@@ -248,7 +249,6 @@ pub const Session = struct {
                 error.Timeout => break,
                 else => return err,
             };
-            self.last_progress_ms = udp.nowMs(self.io);
             var wire: []const u8 = msg.data;
             if (self.relay_addr != null) {
                 const rp = relay.parsePacket(msg.data) orelse continue;
@@ -268,12 +268,14 @@ pub const Session = struct {
                 }
             }
             const h = decodeHeader(wire) orelse continue;
+            if ((h.flags & flag_punch) != 0) continue;
             const peer = self.peer.?;
             if (self.relay_addr != null or msg.from.eql(&peer)) self.onAck(h.ack);
             if ((h.flags & flag_ack) != 0) continue;
             if (h.seq == self.recv_expected) {
                 try self.pending.appendSlice(self.allocator, h.payload);
                 self.recv_expected +%= 1;
+                self.last_progress_ms = udp.nowMs(self.io);
                 if ((h.flags & flag_fin) != 0) self.fin_recv = true;
                 try self.sendPacket(0, flag_ack, &.{});
                 // Drain buffered out-of-order segments.
@@ -285,6 +287,7 @@ pub const Session = struct {
                     try self.pending.appendSlice(self.allocator, data);
                     self.allocator.free(data);
                     self.recv_expected +%= 1;
+                    self.last_progress_ms = udp.nowMs(self.io);
                     try self.sendPacket(0, flag_ack, &.{});
                 }
             } else if (seqBefore(self.recv_expected, h.seq) and h.seq -% self.recv_expected < 64) {
@@ -319,7 +322,7 @@ pub const Session = struct {
                 else => return err,
             };
             if (decodeHeader(msg.data)) |h| {
-                if ((h.flags & ~(flag_ack | flag_fin)) == 0) {
+                if (h.flags == flag_punch) {
                     self.peer = msg.from;
                     self.last_progress_ms = udp.nowMs(self.io);
                     return;
@@ -357,7 +360,7 @@ pub const Session = struct {
             }
             try self.retransmit();
             if (udp.nowMs(self.io) - self.last_progress_ms > max_wait_ms) return error.UdpTransferTimeout;
-            try self.pump(40);
+            try self.pump(10);
         }
     }
 
