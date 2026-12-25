@@ -332,6 +332,13 @@ const Link = struct {
         }
     }
 
+    fn writeParts(self: *Link, parts: []const []const u8) !void {
+        switch (self.kind) {
+            .tcp => for (parts) |p| try self.writer.?.interface.writeAll(p),
+            .ice => try self.session.?.writeParts(parts),
+        }
+    }
+
     fn finish(self: *Link) !void {
         switch (self.kind) {
             .tcp => try self.writer.?.interface.flush(),
@@ -434,9 +441,7 @@ const Channel = struct {
         Aead.encrypt(ch.out_buf[0..n], &tag, ch.out_buf[0..n], &.{}, ch.nextNonce(), ch.key);
         var len_buf: [4]u8 = undefined;
         std.mem.writeInt(u32, &len_buf, @intCast(n), .big);
-        try ch.link.writeAll(&len_buf);
-        try ch.link.writeAll(ch.out_buf[0..n]);
-        try ch.link.writeAll(&tag);
+        try ch.link.writeParts(&.{ &len_buf, ch.out_buf[0..n], &tag });
     }
 
     fn writeAll(ch: *Channel, data: []const u8) !void {
@@ -924,6 +929,8 @@ fn receiveSession(
     }
     var last_report = udp.nowMs(ch.link.io);
     var last_bytes = received_bytes;
+    var progress_len: usize = 0;
+    defer if (progress_len > 0) warn("\n", .{});
     var g: u64 = 0;
     while (g < nchunks) : (g += 1) {
         if (g % req.peer_count != req.peer_idx or isSkipped(req.skip, g)) continue;
@@ -950,7 +957,15 @@ fn receiveSession(
             const total_f: f64 = @floatFromInt(@max(@as(u64, 1), total_bytes));
             const recv_f: f64 = @floatFromInt(received_bytes);
             const speed_mib = @as(f64, @floatFromInt(received_bytes - last_bytes)) / (dt / 1000.0) / (1024.0 * 1024.0);
-            warn("progress: {d:.1}/{d:.1} MiB ({d:.1}%) {d:.2} MiB/s\n", .{ recv_f / (1024.0 * 1024.0), total_f / (1024.0 * 1024.0), recv_f * 100.0 / total_f, speed_mib });
+            var pad_buf: [256]u8 = undefined;
+            const line = std.fmt.bufPrint(&pad_buf, "\rprogress: {d:.1}/{d:.1} MiB ({d:.1}%) {d:.2} MiB/s", .{ recv_f / (1024.0 * 1024.0), total_f / (1024.0 * 1024.0), recv_f * 100.0 / total_f, speed_mib }) catch "";
+            if (line.len < progress_len) {
+                @memset(pad_buf[line.len..progress_len], ' ');
+                warn("{s}", .{pad_buf[0..progress_len]});
+            } else {
+                warn("{s}", .{line});
+                progress_len = line.len;
+            }
             last_report = now;
             last_bytes = received_bytes;
         }

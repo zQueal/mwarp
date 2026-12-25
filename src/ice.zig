@@ -5,9 +5,8 @@ const udp = @import("udp.zig");
 const relay = @import("relay.zig");
 
 const mtu_payload: usize = 1400;
-const window: usize = 128;
-const reorder_size: usize = 256;
-const retransmit_ms: i64 = 100;
+const window: usize = 4096;
+const reorder_size: usize = 4096;
 const max_wait_ms: i64 = 15000;
 
 const flag_ack: u8 = 1;
@@ -144,6 +143,7 @@ const Slot = struct {
     data: [mtu_payload]u8 = undefined,
     sent_ms: i64 = 0,
     acked: bool = true,
+    retransmitted: bool = false,
 };
 
 pub const Session = struct {
@@ -165,6 +165,11 @@ pub const Session = struct {
     relay_addr: ?Io.net.IpAddress = null,
     relay_token: [16]u8 = undefined,
     paired: bool = false,
+    ack_pending: u32 = 0,
+    srtt_ms: i64 = 150,
+    rto_ms: i64 = 300,
+    cwnd: u32 = 32,
+    ssthresh: u32 = window,
 
     pub fn init(io: Io, allocator: Allocator, u: udp.Udp, peer: ?Io.net.IpAddress) !*Session {
         const s = try allocator.create(Session);
@@ -230,23 +235,58 @@ pub const Session = struct {
 
     fn onAck(self: *Session, ack: u32) void {
         const before = self.send_base;
+        const now = udp.nowMs(self.io);
+        var sample_sum: i64 = 0;
+        var sample_count: i64 = 0;
+        var newly_acked: u32 = 0;
         var idx = self.send_base;
         while (idx != self.next_seq) : (idx +%= 1) {
             if (seqBefore(idx, ack) or idx == ack) {
-                self.slots[idx % window].acked = true;
+                const slot = &self.slots[idx % window];
+                if (!slot.acked) {
+                    slot.acked = true;
+                    newly_acked += 1;
+                    if (slot.sent_ms != 0 and !slot.retransmitted) {
+                        const sample = now - slot.sent_ms;
+                        if (sample > 0 and sample < 5000) {
+                            sample_sum += sample;
+                            sample_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (sample_count > 0) {
+            self.srtt_ms = @divTrunc(self.srtt_ms * 7 + @divTrunc(sample_sum, sample_count), 8);
+            self.rto_ms = std.math.clamp(self.srtt_ms * 2 + 50, 100, 2000);
+        }
+        if (newly_acked > 0) {
+            if (self.cwnd < self.ssthresh) {
+                self.cwnd = @min(@as(u32, window), self.cwnd + newly_acked);
+            } else {
+                self.cwnd = @min(@as(u32, window), self.cwnd + 1);
             }
         }
         while (self.send_base != self.next_seq and self.slots[self.send_base % window].acked) {
             self.send_base +%= 1;
         }
-        if (self.send_base != before) self.last_progress_ms = udp.nowMs(self.io);
+        if (self.send_base != before) self.last_progress_ms = now;
+    }
+
+    fn sendAck(self: *Session, force: bool) !void {
+        self.ack_pending += 1;
+        if (force or self.ack_pending >= 16) {
+            self.ack_pending = 0;
+            try self.sendPacket(0, flag_ack, &.{});
+        }
     }
 
     fn pump(self: *Session, wait_ms: u64) !void {
         const deadline = udp.nowMs(self.io) + @as(i64, @intCast(wait_ms));
         while (udp.nowMs(self.io) < deadline) {
             const remaining = @max(@as(i64, 1), deadline - udp.nowMs(self.io));
-            const msg = self.u.recvTimeout(&self.recv_buf, @intCast(remaining)) catch |err| switch (err) {
+            const idle_wait = if (self.ack_pending > 0) @min(remaining, 2) else remaining;
+            const msg = self.u.recvTimeout(&self.recv_buf, @intCast(idle_wait)) catch |err| switch (err) {
                 error.Timeout => break,
                 else => return err,
             };
@@ -279,7 +319,7 @@ pub const Session = struct {
                 self.recv_expected +%= 1;
                 self.last_progress_ms = udp.nowMs(self.io);
                 if ((h.flags & flag_fin) != 0) self.fin_recv = true;
-                try self.sendPacket(0, flag_ack, &.{});
+                try self.sendAck((h.flags & flag_fin) != 0);
                 // Drain buffered out-of-order segments.
                 while (true) {
                     const slot_idx = self.recv_expected % reorder_size;
@@ -290,17 +330,21 @@ pub const Session = struct {
                     self.allocator.free(data);
                     self.recv_expected +%= 1;
                     self.last_progress_ms = udp.nowMs(self.io);
-                    try self.sendPacket(0, flag_ack, &.{});
+                    try self.sendAck(false);
                 }
             } else if (seqBefore(self.recv_expected, h.seq) and h.seq -% self.recv_expected < reorder_size) {
                 const idx = h.seq % reorder_size;
                 if (self.reorder[idx]) |old| self.allocator.free(old);
                 self.reorder[idx] = try self.allocator.dupe(u8, h.payload);
                 self.reorder_seqs[idx] = h.seq;
-                try self.sendPacket(0, flag_ack, &.{});
+                try self.sendAck(true);
             } else {
-                try self.sendPacket(0, flag_ack, &.{});
+                try self.sendAck(true);
             }
+        }
+        if (self.ack_pending > 0) {
+            self.ack_pending = 0;
+            try self.sendPacket(0, flag_ack, &.{});
         }
     }
 
@@ -337,28 +381,53 @@ pub const Session = struct {
     fn retransmit(self: *Session) !void {
         const t = udp.nowMs(self.io);
         var idx = self.send_base;
+        var timed_out = false;
         while (idx != self.next_seq) : (idx +%= 1) {
             const slot = &self.slots[idx % window];
-            if (!slot.acked and (slot.sent_ms == 0 or t - slot.sent_ms >= retransmit_ms)) {
+            if (!slot.acked and (slot.sent_ms == 0 or t - slot.sent_ms >= self.rto_ms)) {
+                if (slot.sent_ms != 0) {
+                    slot.retransmitted = true;
+                    timed_out = true;
+                }
                 try self.sendPacket(slot.seq, 0, slot.data[0..slot.len]);
                 slot.sent_ms = t;
             }
         }
+        if (timed_out) {
+            self.ssthresh = @max(@as(u32, 16), self.cwnd / 2);
+            self.cwnd = self.ssthresh;
+        }
     }
 
     pub fn writeAll(self: *Session, data: []const u8) !void {
-        var rest = data;
-        while (rest.len > 0 or self.send_base != self.next_seq) {
-            while (rest.len > 0 and self.next_seq -% self.send_base < window) {
-                const n = @min(mtu_payload, rest.len);
+        return self.writeParts(&.{data});
+    }
+
+    /// Streams several buffers as one contiguous reliable byte stream: ACKs
+    /// are awaited once for the whole set, not once per buffer.
+    pub fn writeParts(self: *Session, parts: []const []const u8) !void {
+        var remaining_bytes: usize = 0;
+        for (parts) |p| remaining_bytes += p.len;
+        var pi: usize = 0;
+        var poff: usize = 0;
+        while (remaining_bytes > 0 or self.send_base != self.next_seq) {
+            while (remaining_bytes > 0 and self.next_seq -% self.send_base < @min(@as(u32, window), self.cwnd)) {
+                while (poff == parts[pi].len) {
+                    pi += 1;
+                    poff = 0;
+                }
+                const src = parts[pi][poff..];
+                const n = @min(mtu_payload, src.len);
                 const slot = &self.slots[self.next_seq % window];
                 slot.seq = self.next_seq;
                 slot.len = @intCast(n);
-                @memcpy(slot.data[0..n], rest[0..n]);
+                @memcpy(slot.data[0..n], src[0..n]);
                 slot.sent_ms = 0;
                 slot.acked = false;
+                slot.retransmitted = false;
                 self.next_seq +%= 1;
-                rest = rest[n..];
+                poff += n;
+                remaining_bytes -= n;
             }
             try self.retransmit();
             if (udp.nowMs(self.io) - self.last_progress_ms > max_wait_ms) return error.UdpTransferTimeout;
