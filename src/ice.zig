@@ -41,7 +41,8 @@ fn parseXorMappedAddress(resp: []const u8) ?MappedAddr {
         if (attr_type == 0x0020 and attr_len >= 8 and val[1] == 0x01) {
             const port = std.mem.readInt(u16, val[2..4], .big) ^ 0x2112;
             var out: [4]u8 = undefined;
-            for (0..4) |i| out[i] = val[4 + i] ^ "R\x11\xa4\x42"[i];
+            // XOR with the big-endian magic cookie 0x2112A442 (RFC 5389).
+            for (0..4) |i| out[i] = val[4 + i] ^ "\x21\x12\xa4\x42"[i];
             return .{ .ip = out, .port = port };
         }
         if (attr_type == 0x0001 and attr_len >= 8 and val[1] == 0x01) {
@@ -320,6 +321,7 @@ pub const Session = struct {
             if (decodeHeader(msg.data)) |h| {
                 if ((h.flags & ~(flag_ack | flag_fin)) == 0) {
                     self.peer = msg.from;
+                    self.last_progress_ms = udp.nowMs(self.io);
                     return;
                 }
             }
@@ -400,7 +402,7 @@ test "parse STUN XOR-MAPPED-ADDRESS" {
     resp[25] = 0x01;
     std.mem.writeInt(u16, resp[26..28], 0x1a51 ^ 0x2112, .big); // 6741
     const ip = [_]u8{ 203, 0, 113, 5 };
-    for (0..4) |i| resp[28 + i] = ip[i] ^ "R\x11\xa4\x42"[i];
+    for (0..4) |i| resp[28 + i] = ip[i] ^ "\x21\x12\xa4\x42"[i];
     const m = parseXorMappedAddress(&resp).?;
     try std.testing.expectEqual(6737, m.port);
     try std.testing.expectEqual(ip, m.ip);

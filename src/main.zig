@@ -1462,6 +1462,10 @@ fn serveLoop(opts: ServeCtx) !void {
                     .ice_room = ice_room_buf,
                     .hash_hex = hash_hex,
                     .own_port = ice_ice_port,
+                    .seed = opts.seed,
+                    .room = room,
+                    .port = port,
+                    .total = total,
                 };
                 const lt = try std.Thread.spawn(.{}, iceListener, .{listener_ctx});
                 lt.detach();
@@ -1647,6 +1651,10 @@ const IceListenerCtx = struct {
     ice_room: [token_len * 2 + 4]u8,
     hash_hex: [40]u8,
     own_port: u16,
+    seed: bool,
+    room: [token_len * 2]u8,
+    port: u16,
+    total: u64,
 };
 
 fn iceListener(ctx: IceListenerCtx) void {
@@ -1654,7 +1662,7 @@ fn iceListener(ctx: IceListenerCtx) void {
         warn("ICE listener: {s}\n", .{@errorName(err)});
         return;
     };
-    const deadline = udp.nowMs(ctx.io) + 30_000;
+    const deadline = udp.nowMs(ctx.io) + 30 * 60_000;
     const punch = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 1 };
     var last_poll: i64 = 0;
     var peers: std.ArrayList(Io.net.IpAddress) = .empty;
@@ -1696,9 +1704,16 @@ fn iceListener(ctx: IceListenerCtx) void {
         session.deinit();
         return;
     };
-    serveOne(ctx.allocator, link, ctx.token, ctx.files) catch |err| {
+    if (serveOne(ctx.allocator, link, ctx.token, ctx.files)) |_| {
+        warn("ICE transfer complete\n", .{});
+        if (!ctx.seed) {
+            _ = announce(ctx.allocator, ctx.io, ctx.tracker, &ctx.room, &ctx.hash_hex, ctx.port, ctx.total, "stopped") catch {};
+            _ = announce(ctx.allocator, ctx.io, ctx.tracker, &ctx.ice_room, &ctx.hash_hex, ctx.own_port, ctx.total, "stopped") catch {};
+            std.process.exit(0);
+        }
+    } else |err| {
         warn("ICE transfer failed: {s}\n", .{@errorName(err)});
-    };
+    }
 }
 
 fn dhtAnnouncer(ctx: DhtCtx) void {
