@@ -1458,6 +1458,10 @@ fn serveLoop(opts: ServeCtx) !void {
                     .u = r.u,
                     .token = token_bytes,
                     .files = files,
+                    .tracker = opts.tracker,
+                    .ice_room = ice_room_buf,
+                    .hash_hex = hash_hex,
+                    .own_port = ice_ice_port,
                 };
                 const lt = try std.Thread.spawn(.{}, iceListener, .{listener_ctx});
                 lt.detach();
@@ -1639,6 +1643,10 @@ const IceListenerCtx = struct {
     u: udp.Udp,
     token: [token_len]u8,
     files: []const FileEntry,
+    tracker: []const u8,
+    ice_room: [token_len * 2 + 4]u8,
+    hash_hex: [40]u8,
+    own_port: u16,
 };
 
 fn iceListener(ctx: IceListenerCtx) void {
@@ -1647,8 +1655,33 @@ fn iceListener(ctx: IceListenerCtx) void {
         return;
     };
     const deadline = udp.nowMs(ctx.io) + 30_000;
+    const punch = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    var last_poll: i64 = 0;
+    var peers: std.ArrayList(Io.net.IpAddress) = .empty;
+    defer peers.deinit(ctx.allocator);
     while (session.peer == null and !stop_requested.load(.seq_cst) and udp.nowMs(ctx.io) < deadline) {
-        session.waitForPeer(200) catch |err| {
+        // Full-ICE style: poll the tracker's ICE room for the receiver's
+        // candidate and punch from our STUN socket so the NAT opening faces
+        // the receiver's IP too (restricted-cone NAT on our side).
+        const now = udp.nowMs(ctx.io);
+        if (now - last_poll >= 250) {
+            last_poll = now;
+            peers.clearRetainingCapacity();
+            if (announce(ctx.allocator, ctx.io, ctx.tracker, &ctx.ice_room, &ctx.hash_hex, ctx.own_port, 1, null)) |resp| {
+                if (resp.compactPeers(ctx.allocator)) |list| {
+                    defer ctx.allocator.free(list);
+                    for (list) |p| {
+                        if (p == .ip4 and p.ip4.port != ctx.own_port) {
+                            peers.append(ctx.allocator, p) catch {};
+                        }
+                    }
+                } else |_| {}
+            } else |_| {}
+            for (peers.items[0..@min(peers.items.len, 5)]) |target| {
+                ctx.u.send(&target, &punch) catch {};
+            }
+        }
+        session.waitForPeer(120) catch |err| {
             if (err == error.Timeout) continue;
             warn("ICE wait: {s}\n", .{@errorName(err)});
             session.deinit();
@@ -1879,13 +1912,18 @@ fn icePunch(
         warn("STUN unavailable ({s}), ICE disabled\n", .{@errorName(err)});
         return null;
     };
+    // Publish our reflexive port so the sender can punch toward us too.
+    _ = announce(allocator, io, tracker, ice_room, hash_hex, local.addr.getPort(), 1, "started") catch {};
     const punch = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 1 };
-    for (peer_list[0..@min(peer_list.len, 5)]) |target| {
-        warn("punching ICE candidate {f}...\n", .{target});
-        for (0..3) |_| {
+    const targets = peer_list[0..@min(peer_list.len, 5)];
+    for (targets) |target| warn("punching ICE candidate {f}...\n", .{target});
+    // Keep punching for a few seconds: the sender needs a tracker poll to
+    // learn our candidate and start its own checks (full-ICE behaviour).
+    for (0..20) |_| {
+        for (targets) |target| {
             local.u.send(&target, &punch) catch {};
-            std.Io.sleep(io, .{ .nanoseconds = 100 * std.time.ns_per_ms }, .awake) catch {};
         }
+        std.Io.sleep(io, .{ .nanoseconds = 150 * std.time.ns_per_ms }, .awake) catch {};
     }
     return try ice.Session.init(io, allocator, local.u, peer_list[0]);
 }

@@ -44,7 +44,7 @@ File arguments land directly in the receiver's output directory (`file.zip` → 
 5. Sender streams one encrypted manifest (relative paths and sizes), then the requested 64 KiB chunk frames `[file_idx, offset, len, data]` as ChaCha20-Poly1305 records with monotonic counter nonces, then an end marker. Every byte including filenames is authenticated.
 6. Default mode: sender sends `event=stopped` and exits. **No seeding by default.** `--seed` keeps `send` or `get` alive until killed. `Ctrl+C` / `SIGTERM` exits immediately on all platforms (`_exit`/`exit_group`/`RtlExitUserProcess`), since blocking `std.Io` syscalls retry on `EINTR`.
 7. Dual-stack IPv4/IPv6 listeners: mwarp announces the same port for both families and parses PrivTracker `peers` and `peers6`. Global IPv6 connects directly with no NAT traversal.
-8. NAT traversal: automatic NAT-PMP or UPnP IGD port mapping on startup; if TCP fails, STUN-based UDP hole punching (ICE-lite) carries the same encrypted stream over a reliable UDP session (selective-repeat ARQ, window 16). Default STUN uses hardcoded IPs (no DNS dependency) and probes two servers to detect symmetric NAT. For symmetric NAT without IPv6, both sides can optionally use `--relay HOST:PORT` pointing at a self-hosted `mwarp relay` (sees only ciphertext, IPs, and the token).
+8. NAT traversal: automatic NAT-PMP or UPnP IGD port mapping on startup; UDP hole punching runs first and carries the same encrypted stream over a reliable UDP session (selective-repeat ARQ, window 16). Default STUN uses hardcoded IPs (no DNS dependency) and probes two servers to detect symmetric NAT. Punching is bidirectional (full-ICE style): the receiver publishes its reflexive port in the tracker's `-ice` room and punches for several seconds, while the sender polls that room and punches back from its STUN socket, opening restricted-cone NATs on both sides. For symmetric NAT without IPv6, both sides can optionally use `--relay HOST:PORT` pointing at a self-hosted `mwarp relay` (sees only ciphertext, IPs, and the token).
 
 ## Multiple files and failures
 
@@ -87,7 +87,7 @@ Windows UDP readiness uses Winsock `select` with `WSAStartup`; POSIX uses `poll`
 zvm use 0.16.0
 zig build
 zig build test
-zig build -Dversion=0.5
+zig build -Dversion=0.6
 zig build -Dtarget=x86_64-windows.win7-gnu
 zig build -Dtarget=x86_64-linux-musl
 zig build -Dtarget=aarch64-macos-none
