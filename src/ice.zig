@@ -170,6 +170,8 @@ pub const Session = struct {
     rto_ms: i64 = 300,
     cwnd: u32 = 32,
     ssthresh: u32 = window,
+    dup_acks: u8 = 0,
+    last_backoff_ms: i64 = 0,
 
     pub fn init(io: Io, allocator: Allocator, u: udp.Udp, peer: ?Io.net.IpAddress) !*Session {
         const s = try allocator.create(Session);
@@ -233,15 +235,33 @@ pub const Session = struct {
         try self.u.send(&peer, pkt.items);
     }
 
-    fn onAck(self: *Session, ack: u32) void {
+    fn onAck(self: *Session, ack: u32) !void {
         const before = self.send_base;
         const now = udp.nowMs(self.io);
+        if (ack == self.send_base and self.send_base != self.next_seq) {
+            self.dup_acks += 1;
+            if (self.dup_acks >= 3) {
+                // The receiver kept asking for the same next sequence while
+                // later packets arrived: retransmit the gap immediately.
+                const slot = &self.slots[self.send_base % window];
+                if (!slot.acked) {
+                    try self.sendPacket(slot.seq, 0, slot.data[0..slot.len]);
+                    slot.sent_ms = now;
+                    slot.retransmitted = true;
+                }
+                self.dup_acks = 0;
+            }
+        } else if (seqBefore(self.send_base, ack)) {
+            self.dup_acks = 0;
+        }
         var sample_sum: i64 = 0;
         var sample_count: i64 = 0;
         var newly_acked: u32 = 0;
         var idx = self.send_base;
         while (idx != self.next_seq) : (idx +%= 1) {
-            if (seqBefore(idx, ack) or idx == ack) {
+            // ack is the receiver's next expected sequence: everything before
+            // it arrived, but idx == ack may still be unsent or in flight.
+            if (seqBefore(idx, ack)) {
                 const slot = &self.slots[idx % window];
                 if (!slot.acked) {
                     slot.acked = true;
@@ -282,6 +302,7 @@ pub const Session = struct {
     }
 
     fn pump(self: *Session, wait_ms: u64) !void {
+        if (self.send_base != self.next_seq) try self.retransmit();
         const deadline = udp.nowMs(self.io) + @as(i64, @intCast(wait_ms));
         var got_any = false;
         var current: ?udp.Message = null;
@@ -331,7 +352,7 @@ pub const Session = struct {
             if ((h.flags & flag_punch) != 0) continue;
             if ((h.flags & flag_ack) == 0) self.last_progress_ms = udp.nowMs(self.io);
             const peer = self.peer.?;
-            if (self.relay_addr != null or msg.from.eql(&peer)) self.onAck(h.ack);
+            if (self.relay_addr != null or msg.from.eql(&peer)) try self.onAck(h.ack);
             if ((h.flags & flag_ack) != 0) continue;
             if (h.seq == self.recv_expected) {
                 try self.pending.appendSlice(self.allocator, h.payload);
@@ -413,8 +434,11 @@ pub const Session = struct {
             }
         }
         if (timed_out) {
-            self.ssthresh = @max(@as(u32, 16), self.cwnd / 2);
-            self.cwnd = self.ssthresh;
+            if (t - self.last_backoff_ms >= self.rto_ms) {
+                self.ssthresh = @max(@as(u32, 32), self.cwnd / 2);
+                self.cwnd = self.ssthresh;
+                self.last_backoff_ms = t;
+            }
         }
     }
 
@@ -422,14 +446,16 @@ pub const Session = struct {
         return self.writeParts(&.{data});
     }
 
-    /// Streams several buffers as one contiguous reliable byte stream: ACKs
-    /// are awaited once for the whole set, not once per buffer.
+    /// Copies several buffers into the reliable send window as one contiguous
+    /// stream and returns once queued. `finish` waits for delivery. This lets
+    /// the application queue multiple encrypted frames instead of paying one
+    /// round trip per frame.
     pub fn writeParts(self: *Session, parts: []const []const u8) !void {
         var remaining_bytes: usize = 0;
         for (parts) |p| remaining_bytes += p.len;
         var pi: usize = 0;
         var poff: usize = 0;
-        while (remaining_bytes > 0 or self.send_base != self.next_seq) {
+        while (remaining_bytes > 0) {
             while (remaining_bytes > 0 and self.next_seq -% self.send_base < @min(@as(u32, window), self.cwnd)) {
                 while (poff == parts[pi].len) {
                     pi += 1;
@@ -449,6 +475,7 @@ pub const Session = struct {
                 remaining_bytes -= n;
             }
             try self.retransmit();
+            if (remaining_bytes == 0) return;
             if (udp.nowMs(self.io) - self.last_progress_ms > max_wait_ms) return error.UdpTransferTimeout;
             try self.pump(4);
         }
@@ -499,6 +526,63 @@ test "parse STUN XOR-MAPPED-ADDRESS" {
     const m = parseXorMappedAddress(&resp).?;
     try std.testing.expectEqual(6737, m.port);
     try std.testing.expectEqual(ip, m.ip);
+}
+
+test "cumulative ACK never acknowledges the next expected packet" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const u = try udp.Udp.bind(io, 0);
+    const s = try Session.init(io, a, u, null);
+    defer s.deinit();
+
+    s.next_seq = 3;
+    s.slots[0].acked = false;
+    s.slots[0].sent_ms = 1;
+    s.slots[1].acked = false;
+    s.slots[1].sent_ms = 0; // created locally, never sent
+    s.slots[2].acked = false;
+    s.slots[2].sent_ms = 1;
+
+    try s.onAck(1); // packet 0 arrived; packets 1 and 2 did not
+    try std.testing.expect(s.slots[0].acked);
+    try std.testing.expect(!s.slots[1].acked);
+    try std.testing.expect(!s.slots[2].acked);
+    try std.testing.expectEqual(@as(u32, 1), s.send_base);
+
+    try s.onAck(2); // packet 1 arrived later
+    try std.testing.expect(s.slots[1].acked);
+    try std.testing.expect(!s.slots[2].acked);
+    try std.testing.expectEqual(@as(u32, 2), s.send_base);
+}
+
+test "three duplicate ACKs fast-retransmit the missing sequence" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ua = try udp.Udp.bind(io, 0);
+    const ub = try udp.Udp.bind(io, 0);
+    defer ub.close();
+    const s = try Session.init(io, a, ua, ip4(.{ 127, 0, 0, 1 }, ub.getPort()));
+    defer s.deinit();
+
+    s.next_seq = 1;
+    s.slots[0].seq = 0;
+    s.slots[0].len = 4;
+    @memcpy(s.slots[0].data[0..4], "test");
+    s.slots[0].acked = false;
+    s.slots[0].sent_ms = udp.nowMs(io);
+    try s.onAck(0);
+    try s.onAck(0);
+    try s.onAck(0);
+
+    var buf: [64]u8 = undefined;
+    const msg = try ub.recvTimeout(&buf, 1000);
+    const h = Session.decodeHeader(msg.data).?;
+    try std.testing.expectEqual(@as(u32, 0), h.seq);
+    try std.testing.expectEqualStrings("test", h.payload);
 }
 
 const LoopbackCtx = struct {
