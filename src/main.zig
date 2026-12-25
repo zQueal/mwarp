@@ -35,6 +35,42 @@ extern "kernel32" fn SetConsoleCtrlHandler(
     add: std.os.windows.BOOL,
 ) callconv(.winapi) std.os.windows.BOOL;
 
+const IfAddrs = extern struct {
+    next: ?*IfAddrs,
+    name: ?[*:0]u8,
+    flags: c_uint,
+    addr: ?*const anyopaque,
+    netmask: ?*const anyopaque,
+    dstaddr: ?*const anyopaque,
+    data: ?*anyopaque,
+};
+
+extern "c" fn getifaddrs(ifap: *?*IfAddrs) c_int;
+extern "c" fn freeifaddrs(ifa: ?*IfAddrs) void;
+
+const WsaData = extern struct {
+    w_version: u16,
+    w_high_version: u16,
+    description: [257]u8,
+    system_status: [129]u8,
+    max_sockets: u16,
+    max_udp_dg: u16,
+    vendor_info: ?*anyopaque,
+};
+
+const HostEnt = extern struct {
+    name: [*:0]u8,
+    aliases: ?*?[*:0]u8,
+    addrtype: c_short,
+    length: c_short,
+    addr_list: ?[*]?[*]u8,
+};
+
+extern "ws2_32" fn WSAStartup(version: u16, data: *WsaData) callconv(.winapi) c_int;
+extern "ws2_32" fn WSACleanup() callconv(.winapi) c_int;
+extern "ws2_32" fn gethostname(name: [*]u8, namelen: c_int) callconv(.winapi) c_int;
+extern "ws2_32" fn gethostbyname(name: [*:0]const u8) callconv(.winapi) ?*HostEnt;
+
 fn winCtrlHandler(_: u32) callconv(.winapi) std.os.windows.BOOL {
     std.process.exit(130);
     return .TRUE;
@@ -87,12 +123,13 @@ fn usage() void {
         \\
         \\Usage:
         \\  mwarp --version
-        \\  mwarp get --listen --host HOST [--bind ADDR] [--port N]
-        \\            [--connections N] [--out DIR] [--resume]
-        \\  mwarp send <transfer-code> <file-or-dir>...
+        \\  mwarp receive [--port N] [--connections N] [--out DIR] [--resume]
+        \\                [--host HOST] [--bind ADDR]
+        \\  mwarp send <transfer-hash> <file-or-dir>...
         \\
-        \\The receiver listens on the public host. The sender dials out to it.
-        \\--host is the hostname or IP address the sender should connect to.
+        \\The receiver detects its public address and prints a transfer hash.
+        \\The sender dials out to the receiver. No IP addresses are required.
+        \\--host optionally overrides the public hostname or IP address.
         \\--connections is the number of parallel TCP streams (1-32, default 4).
         \\--resume continues interrupted files from .mwarp-part files.
         \\--out writes received files into an existing directory.
@@ -103,41 +140,10 @@ fn usage() void {
 }
 
 // ---------------------------------------------------------------------------
-// Transfer ticket: mwarp:HOST:PORT:TOKEN:CONNECTIONS
+// Transfer hash: m1_<base64url(version, host, port, token, connections)>
 // ---------------------------------------------------------------------------
 
-fn formatToken(token: [token_len]u8, out: *[35]u8) []const u8 {
-    const hex = "0123456789abcdef";
-    var p: usize = 0;
-    for (token, 0..) |b, i| {
-        if (i != 0 and i % 4 == 0) {
-            out[p] = '-';
-            p += 1;
-        }
-        out[p] = hex[b >> 4];
-        out[p + 1] = hex[b & 0x0f];
-        p += 2;
-    }
-    return out[0..p];
-}
-
-fn parseToken(text: []const u8) ![token_len]u8 {
-    var hex_buf: [token_len * 2]u8 = undefined;
-    var n: usize = 0;
-    for (text) |c| {
-        if (c == '-') continue;
-        if (n >= hex_buf.len) return error.InvalidToken;
-        hex_buf[n] = switch (c) {
-            'A'...'F' => c + 32,
-            else => c,
-        };
-        n += 1;
-    }
-    if (n != hex_buf.len) return error.InvalidToken;
-    var token: [token_len]u8 = undefined;
-    _ = std.fmt.hexToBytes(&token, &hex_buf) catch return error.InvalidToken;
-    return token;
-}
+const ticket_payload_max = 1 + 1 + 255 + 2 + token_len + 1;
 
 fn validateHost(host: []const u8) !void {
     if (host.len == 0 or host.len > 255) return error.InvalidHost;
@@ -154,47 +160,53 @@ const Ticket = struct {
 };
 
 fn formatTicket(allocator: std.mem.Allocator, raw_host: []const u8, port: u16, token: [token_len]u8, connections: u8) ![]u8 {
+    if (port == 0 or connections == 0 or connections > max_connections) return error.InvalidTicket;
     var host = raw_host;
     if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') host = host[1 .. host.len - 1];
     try validateHost(host);
-    var tok_buf: [35]u8 = undefined;
-    const tok = formatToken(token, &tok_buf);
-    if (std.mem.indexOfScalar(u8, host, ':') != null) {
-        return try std.fmt.allocPrint(allocator, "mwarp:[{s}]:{d}:{s}:{d}", .{ host, port, tok, connections });
-    }
-    return try std.fmt.allocPrint(allocator, "mwarp:{s}:{d}:{s}:{d}", .{ host, port, tok, connections });
+    var payload: [ticket_payload_max]u8 = undefined;
+    var p: usize = 0;
+    payload[p] = 1;
+    p += 1;
+    payload[p] = @intCast(host.len);
+    p += 1;
+    @memcpy(payload[p..][0..host.len], host);
+    p += host.len;
+    std.mem.writeInt(u16, payload[p..][0..2], port, .big);
+    p += 2;
+    @memcpy(payload[p..][0..token_len], &token);
+    p += token_len;
+    payload[p] = connections;
+    p += 1;
+    const enc_len = std.base64.url_safe_no_pad.Encoder.calcSize(p);
+    const out = try allocator.alloc(u8, 3 + enc_len);
+    @memcpy(out[0..3], "m1_");
+    _ = std.base64.url_safe_no_pad.Encoder.encode(out[3..], payload[0..p]);
+    return out;
 }
 
-fn parseTicket(text: []const u8) !Ticket {
-    if (!std.mem.startsWith(u8, text, "mwarp:")) return error.InvalidTicket;
-    var rest = text["mwarp:".len..];
-    if (rest.len == 0) return error.InvalidTicket;
-    var host: []const u8 = undefined;
-    if (rest[0] == '[') {
-        const close = std.mem.indexOfScalar(u8, rest, ']') orelse return error.InvalidTicket;
-        host = rest[1..close];
-        if (close + 1 >= rest.len or rest[close + 1] != ':') return error.InvalidTicket;
-        rest = rest[close + 2 ..];
-    } else {
-        const colon = std.mem.indexOfScalar(u8, rest, ':') orelse return error.InvalidTicket;
-        host = rest[0..colon];
-        rest = rest[colon + 1 ..];
-    }
-    try validateHost(host);
-    var fields: [3][]const u8 = undefined;
-    var count: usize = 0;
-    var it = std.mem.splitScalar(u8, rest, ':');
-    while (it.next()) |part| {
-        if (count >= fields.len) return error.InvalidTicket;
-        fields[count] = part;
-        count += 1;
-    }
-    if (count != fields.len) return error.InvalidTicket;
-    const port = std.fmt.parseInt(u16, fields[0], 10) catch return error.InvalidTicket;
-    if (port == 0) return error.InvalidTicket;
-    const token = parseToken(fields[1]) catch return error.InvalidTicket;
-    const connections = std.fmt.parseInt(u8, fields[2], 10) catch return error.InvalidTicket;
+fn parseTicket(allocator: std.mem.Allocator, text: []const u8) !Ticket {
+    if (!std.mem.startsWith(u8, text, "m1_")) return error.InvalidTicket;
+    const src = text[3..];
+    var decoded: [ticket_payload_max]u8 = undefined;
+    const n = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(src) catch return error.InvalidTicket;
+    if (n < 22 or n > decoded.len) return error.InvalidTicket;
+    std.base64.url_safe_no_pad.Decoder.decode(decoded[0..n], src) catch return error.InvalidTicket;
+    if (decoded[0] != 1) return error.InvalidTicket;
+    const host_len: usize = decoded[1];
+    if (n != 1 + 1 + host_len + 2 + token_len + 1) return error.InvalidTicket;
+    const host_raw = decoded[2 .. 2 + host_len];
+    try validateHost(host_raw);
+    var pos: usize = 2 + host_len;
+    const port = std.mem.readInt(u16, decoded[pos..][0..2], .big);
+    pos += 2;
+    var token: [token_len]u8 = undefined;
+    @memcpy(&token, decoded[pos..][0..token_len]);
+    pos += token_len;
+    const connections = decoded[pos];
     if (connections == 0 or connections > max_connections) return error.InvalidTicket;
+    if (port == 0) return error.InvalidTicket;
+    const host = try allocator.dupe(u8, host_raw);
     return .{ .host = host, .port = port, .token = token, .connections = connections };
 }
 
@@ -1259,6 +1271,156 @@ fn resolveBind(io: Io, bind: []const u8, port: u16) !Io.net.IpAddress {
     return error.InvalidBindAddress;
 }
 
+const public_ip_urls = [_][]const u8{
+    "https://api.ipify.org",
+    "https://ipv4.icanhazip.com",
+    "https://ifconfig.me/ip",
+};
+
+fn fetchPublicIpText(allocator: std.mem.Allocator, io: Io, url: []const u8) ![]u8 {
+    var buf: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    var client = std.http.Client{ .allocator = allocator, .io = io };
+    defer client.deinit();
+    const result = try client.fetch(.{
+        .location = .{ .url = url },
+        .response_writer = &writer,
+    });
+    if (result.status != .ok) return error.PublicAddressUnavailable;
+    const text = std.mem.trim(u8, buf[0..writer.end], " \t\r\n");
+    if (text.len == 0 or text.len > 64) return error.PublicAddressUnavailable;
+    return try allocator.dupe(u8, text);
+}
+
+fn ipv4Score(ip: [4]u8, allow_private: bool) u8 {
+    if (ip[0] == 0 or ip[0] == 127) return 0;
+    if (ip[0] == 169 and ip[1] == 254) return 0;
+    const private = ip[0] == 10 or
+        (ip[0] == 172 and ip[1] >= 16 and ip[1] <= 31) or
+        (ip[0] == 192 and ip[1] == 168) or
+        (ip[0] == 100 and ip[1] >= 64 and ip[1] <= 127);
+    if (private) return if (allow_private) 1 else 0;
+    return 4;
+}
+
+/// Finds a usable local IPv4 address without contacting any external service.
+/// On a VPS the public interface address is found directly.
+fn detectLocalHost(allocator: std.mem.Allocator, io: Io, allow_private: bool) ![]const u8 {
+    if (builtin.os.tag == .windows) return detectLocalHostWindows(allocator, allow_private);
+    if (builtin.os.tag == .linux) return detectLocalHostLinux(allocator, io, allow_private);
+    var list: ?*IfAddrs = null;
+    if (getifaddrs(&list) != 0) return error.NoLocalAddress;
+    defer freeifaddrs(list);
+    var best_ip: [4]u8 = undefined;
+    var best_score: u8 = 0;
+    var cur = list;
+    while (cur) |ifa| : (cur = ifa.next) {
+        if ((ifa.flags & 0x1) == 0 or (ifa.flags & 0x8) != 0) continue; // UP, not LOOPBACK
+        const addr = ifa.addr orelse continue;
+        const raw: [*]const u8 = @ptrCast(addr);
+        const family: u16 = if (builtin.os.tag == .macos)
+            raw[1]
+        else
+            std.mem.readInt(u16, raw[0..2], .native);
+        if (family != 2) continue; // AF_INET
+        const ip = [4]u8{ raw[4], raw[5], raw[6], raw[7] };
+        const score = ipv4Score(ip, allow_private);
+        if (score > best_score) {
+            best_score = score;
+            best_ip = ip;
+        }
+    }
+    if (best_score == 0) return error.NoLocalAddress;
+    return try std.fmt.allocPrint(allocator, "{d}.{d}.{d}.{d}", .{ best_ip[0], best_ip[1], best_ip[2], best_ip[3] });
+}
+
+fn detectLocalHostLinux(allocator: std.mem.Allocator, io: Io, allow_private: bool) ![]const u8 {
+    const file = try Io.Dir.openFileAbsolute(io, "/proc/net/fib_trie", .{});
+    defer file.close(io);
+    var buf: [128 * 1024]u8 = undefined;
+    const n = try file.readStreaming(io, &.{&buf});
+    const data = buf[0..n];
+    var best_ip: [4]u8 = undefined;
+    var best_score: u8 = 0;
+    var pending_ip: ?[4]u8 = null;
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "|-- ")) |marker| {
+            const rest = line[marker + 4 ..];
+            const end = std.mem.indexOfAny(u8, rest, " \t\r") orelse rest.len;
+            if (Io.net.IpAddress.parseIp4(rest[0..end], 0)) |ip_addr| {
+                pending_ip = ip_addr.ip4.bytes;
+            } else |_| {
+                pending_ip = null;
+            }
+            continue;
+        }
+        if (std.mem.indexOf(u8, line, "/32 host LOCAL") != null) {
+            if (pending_ip) |ip| {
+                const score = ipv4Score(ip, allow_private);
+                if (score > best_score) {
+                    best_score = score;
+                    best_ip = ip;
+                }
+            }
+            pending_ip = null;
+        }
+    }
+    if (best_score == 0) return error.NoLocalAddress;
+    return try std.fmt.allocPrint(allocator, "{d}.{d}.{d}.{d}", .{ best_ip[0], best_ip[1], best_ip[2], best_ip[3] });
+}
+
+fn detectLocalHostWindows(allocator: std.mem.Allocator, allow_private: bool) ![]const u8 {
+    var wsa: WsaData = undefined;
+    if (WSAStartup(0x0202, &wsa) != 0) return error.NoLocalAddress;
+    defer _ = WSACleanup();
+    var name_buf: [256]u8 = undefined;
+    if (gethostname(&name_buf, name_buf.len) != 0) return error.NoLocalAddress;
+    const len = std.mem.indexOfScalar(u8, &name_buf, 0) orelse name_buf.len;
+    if (len >= name_buf.len) return error.NoLocalAddress;
+    name_buf[len] = 0;
+    const ent = gethostbyname(@ptrCast(&name_buf)) orelse return error.NoLocalAddress;
+    if (ent.addrtype != 2 or ent.length != 4) return error.NoLocalAddress;
+    const list = ent.addr_list orelse return error.NoLocalAddress;
+    var best_ip: [4]u8 = undefined;
+    var best_score: u8 = 0;
+    var i: usize = 0;
+    while (i < 64) : (i += 1) {
+        const p = list[i] orelse break;
+        const ip = [4]u8{ p[0], p[1], p[2], p[3] };
+        const score = ipv4Score(ip, allow_private);
+        if (score > best_score) {
+            best_score = score;
+            best_ip = ip;
+        }
+    }
+    if (best_score == 0) return error.NoLocalAddress;
+    return try std.fmt.allocPrint(allocator, "{d}.{d}.{d}.{d}", .{ best_ip[0], best_ip[1], best_ip[2], best_ip[3] });
+}
+
+/// Asks a public HTTPS echo service which IP address it sees for this host.
+/// Only the receiver's public address is discovered; no file data or token is
+/// sent to these services.
+fn detectPublicHost(allocator: std.mem.Allocator, io: Io) ![]const u8 {
+    if (detectLocalHost(allocator, io, false)) |host| return host else |_| {}
+    var last_err: anyerror = error.PublicAddressUnavailable;
+    for (public_ip_urls) |url| {
+        const text = fetchPublicIpText(allocator, io, url) catch |err| {
+            last_err = err;
+            continue;
+        };
+        if (Io.net.IpAddress.parseIp4(text, 0)) |_| {
+            return text;
+        } else |_| {}
+        if (Io.net.IpAddress.parseIp6(text, 0)) |_| {
+            return text;
+        } else |_| {}
+        last_err = error.InvalidPublicAddress;
+    }
+    if (detectLocalHost(allocator, io, true)) |host| return host else |_| {}
+    return last_err;
+}
+
 fn runListen(arena: std.mem.Allocator, allocator: std.mem.Allocator, io: Io, opts: ReceiveOpts) !void {
     var opened_out: ?Io.Dir = null;
     defer if (opened_out) |*d| d.close(io);
@@ -1278,7 +1440,7 @@ fn runListen(arena: std.mem.Allocator, allocator: std.mem.Allocator, io: Io, opt
     const ticket = try formatTicket(arena, opts.host, actual_port, token, opts.connections);
     warn("listening on {f} with {d} TCP connection(s)\n", .{ server.socket.address, opts.connections });
     var code_line: [700]u8 = undefined;
-    writeStdout(try std.fmt.bufPrint(&code_line, "transfer code: {s}\n", .{ticket}));
+    writeStdout(try std.fmt.bufPrint(&code_line, "transfer hash: {s}\n", .{ticket}));
     warn("waiting for sender...\n", .{});
     try receiveBatch(allocator, io, &server, token, opts, out_dir);
 }
@@ -1313,7 +1475,7 @@ fn connectHost(io: Io, host: []const u8, port: u16) !Io.net.Stream {
 }
 
 fn runSend(arena: std.mem.Allocator, allocator: std.mem.Allocator, io: Io, ticket_text: []const u8, paths: []const []const u8) !void {
-    const ticket = try parseTicket(ticket_text);
+    const ticket = try parseTicket(arena, ticket_text);
     const got = try collectFiles(arena, io, paths);
     const n: usize = ticket.connections;
     warn("connecting to {s}:{d} with {d} TCP connection(s), {d} file(s), {d} bytes\n", .{ ticket.host, ticket.port, n, got.files.len, got.total });
@@ -1418,8 +1580,7 @@ pub fn main(init: std.process.Init) !void {
             return error.InvalidArguments;
         }
         try runSend(arena, gpa, io, code.?, paths.items);
-    } else if (std.mem.eql(u8, cmd, "get")) {
-        var listen = false;
+    } else if (std.mem.eql(u8, cmd, "receive")) {
         var host: ?[]const u8 = null;
         var bind: []const u8 = "0.0.0.0";
         var port: u16 = default_port;
@@ -1429,9 +1590,7 @@ pub fn main(init: std.process.Init) !void {
         var i: usize = 1;
         while (i < argv.len) : (i += 1) {
             const a = argv[i];
-            if (std.mem.eql(u8, a, "--listen")) {
-                listen = true;
-            } else if (std.mem.eql(u8, a, "--resume")) {
+            if (std.mem.eql(u8, a, "--resume")) {
                 do_resume = true;
             } else if (std.mem.eql(u8, a, "--host") and i + 1 < argv.len) {
                 i += 1;
@@ -1453,7 +1612,7 @@ pub fn main(init: std.process.Init) !void {
                 return error.InvalidArguments;
             }
         }
-        if (!listen or connections == 0 or connections > max_connections) {
+        if (connections == 0 or connections > max_connections) {
             usage();
             return error.InvalidArguments;
         }
@@ -1463,8 +1622,11 @@ pub fn main(init: std.process.Init) !void {
         } else if (!std.mem.eql(u8, bind, "0.0.0.0") and !std.mem.eql(u8, bind, "::")) {
             chosen_host = bind;
         } else {
-            chosen_host = "127.0.0.1";
-            warn("note: no --host given; ticket uses 127.0.0.1. Pass --host <public-address> for remote senders.\n", .{});
+            warn("detecting public address...\n", .{});
+            chosen_host = detectPublicHost(arena, io) catch |err| {
+                warn("could not detect public address ({s}); pass --host HOST to override\n", .{@errorName(err)});
+                return err;
+            };
         }
         try runListen(arena, gpa, io, .{
             .host = chosen_host,
@@ -1484,18 +1646,15 @@ pub fn main(init: std.process.Init) !void {
 // Unit tests
 // ---------------------------------------------------------------------------
 
-test "ticket and token round trip" {
+test "opaque transfer hash round trip" {
     const token = [_]u8{0xde} ** token_len;
-    var buf: [35]u8 = undefined;
-    const tok = formatToken(token, &buf);
-    try std.testing.expectEqualStrings("dededede-dededede-dededede-dededede", tok);
-    try std.testing.expectEqual(token, try parseToken("DEDEDEDE-DEDEDEDE-DEDEDEDE-DEDEDEDE"));
-
     const a = std.testing.allocator;
     const ticket_text = try formatTicket(a, "185.44.65.192", 9348, token, 8);
     defer a.free(ticket_text);
-    try std.testing.expectEqualStrings("mwarp:185.44.65.192:9348:dededede-dededede-dededede-dededede:8", ticket_text);
-    const ticket = try parseTicket(ticket_text);
+    try std.testing.expect(std.mem.startsWith(u8, ticket_text, "m1_"));
+    try std.testing.expect(std.mem.indexOf(u8, ticket_text, "185.44") == null);
+    const ticket = try parseTicket(a, ticket_text);
+    defer a.free(ticket.host);
     try std.testing.expectEqualStrings("185.44.65.192", ticket.host);
     try std.testing.expectEqual(@as(u16, 9348), ticket.port);
     try std.testing.expectEqual(token, ticket.token);
@@ -1503,11 +1662,14 @@ test "ticket and token round trip" {
 
     const v6 = try formatTicket(a, "::1", 9443, token, 2);
     defer a.free(v6);
-    const parsed_v6 = try parseTicket(v6);
+    const parsed_v6 = try parseTicket(a, v6);
+    defer a.free(parsed_v6.host);
     try std.testing.expectEqualStrings("::1", parsed_v6.host);
-    try std.testing.expectError(error.InvalidTicket, parseTicket("mwarp:host:0:dededede-dededede-dededede-dededede:8"));
-    try std.testing.expectError(error.InvalidTicket, parseTicket("mwarp:host:9348:bad:8"));
-    try std.testing.expectError(error.InvalidTicket, parseTicket("mwarp:host:9348:dededede-dededede-dededede-dededede:33"));
+    try std.testing.expectError(error.InvalidTicket, formatTicket(a, "host", 0, token, 8));
+    try std.testing.expectError(error.InvalidTicket, formatTicket(a, "host", 9348, token, 33));
+    try std.testing.expectError(error.InvalidTicket, parseTicket(a, "mwarp:host:9348:bad:8"));
+    try std.testing.expectError(error.InvalidTicket, parseTicket(a, "m1_"));
+    try std.testing.expectError(error.InvalidTicket, parseTicket(a, "m1_AAAA"));
 }
 
 test "safe relative paths" {
