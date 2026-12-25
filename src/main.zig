@@ -21,6 +21,8 @@ const handshake_magic = "MWARP2\x00\x00";
 const request_version: u8 = 2;
 const label_s2c = "mwarp-v2-data";
 const label_c2s = "mwarp-v2-control";
+const worker_stack_size = 1024 * 1024;
+const watchdog_stack_size = 128 * 1024;
 
 extern "kernel32" fn WriteFile(
     hFile: std.os.windows.HANDLE,
@@ -124,11 +126,20 @@ fn usage() void {
         \\Usage:
         \\  mwarp --version
         \\  mwarp receive [--port N] [--connections N] [--out DIR] [--resume]
+        \\                [--daemon] [--state FILE] [--reset]
         \\                [--host HOST] [--bind ADDR]
         \\  mwarp send <transfer-hash> <file-or-dir>...
+        \\  mwarp send --id NAME <file-or-dir>...
+        \\  mwarp s ...                  (alias for send)
+        \\  mwarp r ...                  (alias for receive)
+        \\  mwarp pin NAME <transfer-hash>
+        \\  mwarp unpin NAME
+        \\  mwarp pins
         \\
         \\The receiver detects its public address and prints a transfer hash.
         \\The sender dials out to the receiver. No IP addresses are required.
+        \\--daemon keeps receiving with one stable persisted transfer hash.
+        \\pin saves a receiver's hash under a name for send --id NAME.
         \\--host optionally overrides the public hostname or IP address.
         \\--connections is the number of parallel TCP streams (1-32, default 4).
         \\--resume continues interrupted files from .mwarp-part files.
@@ -1067,12 +1078,17 @@ fn nowMs(io: Io) i64 {
 // ---------------------------------------------------------------------------
 
 const ReceiveOpts = struct {
-    host: []const u8,
+    host: ?[]const u8,
     bind: []const u8,
     port: u16,
+    port_set: bool = false,
     connections: u8,
+    connections_set: bool = false,
     out: []const u8,
     do_resume: bool,
+    daemon: bool = false,
+    state_path: ?[]const u8 = null,
+    reset: bool = false,
 };
 
 const ReceivedSession = struct { link: *Link, ch: *Channel };
@@ -1170,7 +1186,7 @@ fn receiveBatch(allocator: std.mem.Allocator, io: Io, server: *Io.net.Server, to
         const stream = try server.accept(io);
         var watch = HandshakeWatch{ .io = io, .stream = stream };
         var watch_thread: ?std.Thread = null;
-        if (std.Thread.spawn(.{}, watchHandshake, .{&watch})) |t| {
+        if (std.Thread.spawn(.{ .stack_size = watchdog_stack_size }, watchHandshake, .{&watch})) |t| {
             watch_thread = t;
         } else |_| {}
         var link_opt: ?*Link = null;
@@ -1271,7 +1287,7 @@ fn receiveBatch(allocator: std.mem.Allocator, io: Io, server: *Io.net.Server, to
     }
     ready = 0; // worker contexts now own the sessions
     for (ctxs, 0..) |*ctx, idx| {
-        if (std.Thread.spawn(.{}, receiverWorker, .{ctx})) |t| {
+        if (std.Thread.spawn(.{ .stack_size = worker_stack_size }, receiverWorker, .{ctx})) |t| {
             threads[idx] = t;
         } else |_| {
             receiverWorker(ctx);
@@ -1283,6 +1299,7 @@ fn receiveBatch(allocator: std.mem.Allocator, io: Io, server: *Io.net.Server, to
     var first_err: ?anyerror = null;
     for (ctxs) |ctx| {
         if (ctx.result) |err| {
+            warn("receiver connection failed: {s}\n", .{@errorName(err)});
             if (first_err == null) first_err = err;
         }
     }
@@ -1457,18 +1474,72 @@ fn runListen(arena: std.mem.Allocator, allocator: std.mem.Allocator, io: Io, opt
         opened_out = d;
         break :blk d;
     };
-    var bind_addr = try resolveBind(io, opts.bind, opts.port);
+    var token: [token_len]u8 = undefined;
+    var host: []const u8 = undefined;
+    var port = opts.port;
+    var connections = opts.connections;
+    var loaded = false;
+    if (opts.state_path) |state_path| {
+        if (!opts.reset) {
+            if (try readFileMaybe(arena, io, state_path)) |data| {
+                const line = std.mem.trim(u8, data, " \t\r\n");
+                if (line.len == 0) return error.InvalidState;
+                const saved = try parseTicket(arena, line);
+                if (opts.host) |h| {
+                    if (!std.mem.eql(u8, h, saved.host)) return error.StateMismatch;
+                }
+                if (opts.port_set and opts.port != saved.port) return error.StateMismatch;
+                if (opts.connections_set and opts.connections != saved.connections) return error.StateMismatch;
+                loaded = true;
+                token = saved.token;
+                host = saved.host;
+                port = saved.port;
+                connections = saved.connections;
+            }
+        }
+    }
+    if (!loaded) {
+        io.random(&token);
+        if (opts.host) |h| {
+            host = h;
+        } else if (!std.mem.eql(u8, opts.bind, "0.0.0.0") and !std.mem.eql(u8, opts.bind, "::")) {
+            host = opts.bind;
+        } else {
+            warn("detecting public address...\n", .{});
+            host = detectPublicHost(arena, io) catch |err| {
+                warn("could not detect public address ({s}); pass --host HOST to override\n", .{@errorName(err)});
+                return err;
+            };
+        }
+    }
+    var bind_addr = try resolveBind(io, opts.bind, port);
     var server = try Io.net.IpAddress.listen(&bind_addr, io, .{ .reuse_address = true });
     defer server.deinit(io);
     const actual_port = server.socket.address.getPort();
-    var token: [token_len]u8 = undefined;
-    io.random(&token);
-    const ticket = try formatTicket(arena, opts.host, actual_port, token, opts.connections);
-    warn("listening on {f} with {d} TCP connection(s)\n", .{ server.socket.address, opts.connections });
+    if (!loaded) port = actual_port;
+    const ticket = try formatTicket(arena, host, port, token, connections);
+    if (!loaded) {
+        if (opts.state_path) |state_path| {
+            const saved_text = try std.fmt.allocPrint(arena, "{s}\n", .{ticket});
+            try writeFileAtomic(arena, io, state_path, saved_text);
+        }
+    }
+    warn("listening on {f} with {d} TCP connection(s)\n", .{ server.socket.address, connections });
     var code_line: [700]u8 = undefined;
     writeStdout(try std.fmt.bufPrint(&code_line, "transfer hash: {s}\n", .{ticket}));
     warn("waiting for sender...\n", .{});
-    try receiveBatch(allocator, io, &server, token, opts, out_dir);
+    var batch_opts = opts;
+    batch_opts.connections = connections;
+    while (true) {
+        receiveBatch(allocator, io, &server, token, batch_opts, out_dir) catch |err| {
+            if (!opts.daemon) return err;
+            warn("transfer failed: {s}\n", .{@errorName(err)});
+            warn("ready for next transfer\n", .{});
+            continue;
+        };
+        if (!opts.daemon) break;
+        warn("ready for next transfer\n", .{});
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1540,7 +1611,7 @@ fn runSend(arena: std.mem.Allocator, allocator: std.mem.Allocator, io: Io, ticke
     }
     // From here every link is owned by its context/worker.
     for (ctxs, 0..) |*ctx, idx| {
-        if (std.Thread.spawn(.{}, senderWorker, .{ctx})) |t| {
+        if (std.Thread.spawn(.{ .stack_size = worker_stack_size }, senderWorker, .{ctx})) |t| {
             threads[idx] = t;
         } else |_| {
             senderWorker(ctx);
@@ -1552,11 +1623,133 @@ fn runSend(arena: std.mem.Allocator, allocator: std.mem.Allocator, io: Io, ticke
     var first_err: ?anyerror = null;
     for (ctxs) |ctx| {
         if (ctx.result) |err| {
+            warn("sender connection failed: {s}\n", .{@errorName(err)});
             if (first_err == null) first_err = err;
         }
     }
     if (first_err) |err| return err;
     warn("transfer complete\n", .{});
+}
+
+// ---------------------------------------------------------------------------
+// Persistent pins (sender) and daemon state (receiver)
+// ---------------------------------------------------------------------------
+
+fn configDir(allocator: std.mem.Allocator, env: *std.process.Environ.Map) ![]const u8 {
+    if (env.get("MWARP_CONFIG_DIR")) |v| {
+        if (v.len > 0) return try allocator.dupe(u8, v);
+    }
+    if (builtin.os.tag == .windows) {
+        if (env.get("APPDATA")) |v| {
+            if (v.len > 0) return try std.fmt.allocPrint(allocator, "{s}\\mwarp", .{v});
+        }
+        if (env.get("USERPROFILE")) |v| {
+            if (v.len > 0) return try std.fmt.allocPrint(allocator, "{s}\\.mwarp", .{v});
+        }
+    } else {
+        if (env.get("XDG_CONFIG_HOME")) |v| {
+            if (v.len > 0) return try std.fmt.allocPrint(allocator, "{s}/mwarp", .{v});
+        }
+        if (env.get("HOME")) |v| {
+            if (v.len > 0) return try std.fmt.allocPrint(allocator, "{s}/.config/mwarp", .{v});
+        }
+    }
+    return error.ConfigDirUnavailable;
+}
+
+fn pinFilePath(allocator: std.mem.Allocator, env: *std.process.Environ.Map) ![]const u8 {
+    const dir = try configDir(allocator, env);
+    return try std.fmt.allocPrint(allocator, "{s}{c}ids", .{ dir, std.fs.path.sep });
+}
+
+fn defaultStatePath(allocator: std.mem.Allocator, env: *std.process.Environ.Map) ![]const u8 {
+    const dir = try configDir(allocator, env);
+    return try std.fmt.allocPrint(allocator, "{s}{c}receive.state", .{ dir, std.fs.path.sep });
+}
+
+fn ensureParentDir(io: Io, path: []const u8) !void {
+    if (std.fs.path.dirname(path)) |dir| {
+        if (dir.len > 0) try Io.Dir.cwd().createDirPath(io, dir);
+    }
+}
+
+fn writeFileAtomic(allocator: std.mem.Allocator, io: Io, path: []const u8, data: []const u8) !void {
+    try ensureParentDir(io, path);
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+    defer allocator.free(tmp_path);
+    const file = try Io.Dir.createFileAbsolute(io, tmp_path, .{});
+    errdefer file.close(io);
+    try file.writePositionalAll(io, data, 0);
+    if (builtin.os.tag != .windows) {
+        try file.setPermissions(io, Io.File.Permissions.fromMode(0o600));
+    }
+    file.close(io);
+    try Io.Dir.renameAbsolute(tmp_path, path, io);
+}
+
+fn readFileMaybe(allocator: std.mem.Allocator, io: Io, path: []const u8) !?[]u8 {
+    const file = Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return null,
+        else => return err,
+    };
+    defer file.close(io);
+    var stack: [64 * 1024 + 1]u8 = undefined;
+    var total: usize = 0;
+    while (total < stack.len) {
+        const n = try file.readPositionalAll(io, stack[total..], total);
+        if (n == 0) break;
+        total += n;
+    }
+    if (total > 64 * 1024) return error.ConfigTooLarge;
+    return try allocator.dupe(u8, stack[0..total]);
+}
+
+const Pin = struct { id: []const u8, hash: []const u8 };
+
+fn validPinId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 64) return false;
+    for (id) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn loadPins(allocator: std.mem.Allocator, io: Io, path: []const u8) !std.ArrayList(Pin) {
+    var pins: std.ArrayList(Pin) = .empty;
+    const data = try readFileMaybe(allocator, io, path) orelse return pins;
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var fields = std.mem.tokenizeAny(u8, line, " \t");
+        const id = fields.next() orelse return error.InvalidConfig;
+        const hash = fields.next() orelse return error.InvalidConfig;
+        if (fields.next() != null or !validPinId(id)) return error.InvalidConfig;
+        try pins.append(allocator, .{ .id = try allocator.dupe(u8, id), .hash = try allocator.dupe(u8, hash) });
+    }
+    return pins;
+}
+
+fn savePins(allocator: std.mem.Allocator, io: Io, path: []const u8, pins: []const Pin) !void {
+    var out: std.ArrayList(u8) = .empty;
+    for (pins) |p| {
+        try out.appendSlice(allocator, p.id);
+        try out.append(allocator, ' ');
+        try out.appendSlice(allocator, p.hash);
+        try out.append(allocator, '\n');
+    }
+    try writeFileAtomic(allocator, io, path, out.items);
+}
+
+fn resolvePin(allocator: std.mem.Allocator, io: Io, env: *std.process.Environ.Map, id: []const u8) ![]const u8 {
+    if (!validPinId(id)) return error.InvalidId;
+    const path = try pinFilePath(allocator, env);
+    const pins = try loadPins(allocator, io, path);
+    for (pins.items) |p| {
+        if (std.mem.eql(u8, p.id, id)) return p.hash;
+    }
+    return error.UnknownId;
 }
 
 // ---------------------------------------------------------------------------
@@ -1568,6 +1761,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
     const arena = init.arena.allocator();
+    const env = init.environ_map;
 
     var it = try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa);
     defer it.deinit();
@@ -1585,39 +1779,67 @@ pub fn main(init: std.process.Init) !void {
         writeStdout(try std.fmt.bufPrint(&line, "mwarp {s}\n", .{build_options.version}));
         return;
     }
-    if (std.mem.eql(u8, cmd, "send")) {
+    if (std.mem.eql(u8, cmd, "send") or std.mem.eql(u8, cmd, "s")) {
         var code: ?[]const u8 = null;
+        var id: ?[]const u8 = null;
         var paths: std.ArrayList([]const u8) = .empty;
         var i: usize = 1;
         while (i < argv.len) : (i += 1) {
             const a = argv[i];
-            if (std.mem.startsWith(u8, a, "--")) {
+            if (std.mem.eql(u8, a, "--id")) {
+                if (i + 1 >= argv.len) {
+                    usage();
+                    return error.InvalidArguments;
+                }
+                i += 1;
+                id = argv[i];
+            } else if (std.mem.startsWith(u8, a, "--")) {
                 usage();
                 return error.InvalidArguments;
-            }
-            if (code == null) {
+            } else if (id == null and code == null) {
                 code = a;
             } else {
                 try paths.append(arena, a);
             }
         }
-        if (code == null or paths.items.len == 0) {
-            usage();
-            return error.InvalidArguments;
+        if (id) |pin_id| {
+            if (code != null or paths.items.len == 0) {
+                usage();
+                return error.InvalidArguments;
+            }
+            const pinned_hash = try resolvePin(arena, io, env, pin_id);
+            try runSend(arena, gpa, io, pinned_hash, paths.items);
+        } else {
+            if (code == null or paths.items.len == 0) {
+                usage();
+                return error.InvalidArguments;
+            }
+            try runSend(arena, gpa, io, code.?, paths.items);
         }
-        try runSend(arena, gpa, io, code.?, paths.items);
-    } else if (std.mem.eql(u8, cmd, "receive")) {
+    } else if (std.mem.eql(u8, cmd, "receive") or std.mem.eql(u8, cmd, "r")) {
         var host: ?[]const u8 = null;
         var bind: []const u8 = "0.0.0.0";
         var port: u16 = default_port;
+        var port_set = false;
         var connections: u8 = default_connections;
+        var connections_set = false;
         var out: []const u8 = ".";
         var do_resume = false;
+        var daemon = false;
+        var state_path: ?[]const u8 = null;
+        var reset = false;
         var i: usize = 1;
         while (i < argv.len) : (i += 1) {
             const a = argv[i];
             if (std.mem.eql(u8, a, "--resume")) {
                 do_resume = true;
+            } else if (std.mem.eql(u8, a, "--daemon")) {
+                daemon = true;
+            } else if (std.mem.eql(u8, a, "--reset")) {
+                reset = true;
+            } else if (std.mem.eql(u8, a, "--state") and i + 1 < argv.len) {
+                i += 1;
+                state_path = argv[i];
             } else if (std.mem.eql(u8, a, "--host") and i + 1 < argv.len) {
                 i += 1;
                 host = argv[i];
@@ -1627,9 +1849,11 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.mem.eql(u8, a, "--port") and i + 1 < argv.len) {
                 i += 1;
                 port = std.fmt.parseInt(u16, argv[i], 10) catch return error.InvalidPort;
+                port_set = true;
             } else if (std.mem.eql(u8, a, "--connections") and i + 1 < argv.len) {
                 i += 1;
                 connections = std.fmt.parseInt(u8, argv[i], 10) catch return error.InvalidConnections;
+                connections_set = true;
             } else if (std.mem.eql(u8, a, "--out") and i + 1 < argv.len) {
                 i += 1;
                 out = argv[i];
@@ -1642,26 +1866,82 @@ pub fn main(init: std.process.Init) !void {
             usage();
             return error.InvalidArguments;
         }
-        var chosen_host: []const u8 = undefined;
-        if (host) |h| {
-            chosen_host = h;
-        } else if (!std.mem.eql(u8, bind, "0.0.0.0") and !std.mem.eql(u8, bind, "::")) {
-            chosen_host = bind;
-        } else {
-            warn("detecting public address...\n", .{});
-            chosen_host = detectPublicHost(arena, io) catch |err| {
-                warn("could not detect public address ({s}); pass --host HOST to override\n", .{@errorName(err)});
-                return err;
-            };
+        if (daemon and state_path == null) {
+            state_path = try defaultStatePath(arena, env);
+        }
+        if (reset and state_path == null) {
+            usage();
+            return error.InvalidArguments;
         }
         try runListen(arena, gpa, io, .{
-            .host = chosen_host,
+            .host = host,
             .bind = bind,
             .port = port,
+            .port_set = port_set,
             .connections = connections,
+            .connections_set = connections_set,
             .out = out,
             .do_resume = do_resume,
+            .daemon = daemon,
+            .state_path = state_path,
+            .reset = reset,
         });
+    } else if (std.mem.eql(u8, cmd, "pin")) {
+        if (argv.len != 3) {
+            usage();
+            return error.InvalidArguments;
+        }
+        const id = argv[1];
+        const hash = argv[2];
+        if (!validPinId(id)) return error.InvalidId;
+        _ = try parseTicket(arena, hash);
+        const path = try pinFilePath(arena, env);
+        var pins = try loadPins(arena, io, path);
+        var found = false;
+        for (pins.items) |*p| {
+            if (std.mem.eql(u8, p.id, id)) {
+                p.hash = try arena.dupe(u8, hash);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            try pins.append(arena, .{
+                .id = try arena.dupe(u8, id),
+                .hash = try arena.dupe(u8, hash),
+            });
+        }
+        try savePins(arena, io, path, pins.items);
+        var line: [160]u8 = undefined;
+        writeStdout(try std.fmt.bufPrint(&line, "pinned {s}\n", .{id}));
+    } else if (std.mem.eql(u8, cmd, "unpin")) {
+        if (argv.len != 2) {
+            usage();
+            return error.InvalidArguments;
+        }
+        const id = argv[1];
+        if (!validPinId(id)) return error.InvalidId;
+        const path = try pinFilePath(arena, env);
+        const pins = try loadPins(arena, io, path);
+        var kept: std.ArrayList(Pin) = .empty;
+        for (pins.items) |p| {
+            if (!std.mem.eql(u8, p.id, id)) try kept.append(arena, p);
+        }
+        if (kept.items.len == pins.items.len) return error.UnknownId;
+        try savePins(arena, io, path, kept.items);
+        var line: [160]u8 = undefined;
+        writeStdout(try std.fmt.bufPrint(&line, "unpinned {s}\n", .{id}));
+    } else if (std.mem.eql(u8, cmd, "pins")) {
+        if (argv.len != 1) {
+            usage();
+            return error.InvalidArguments;
+        }
+        const path = try pinFilePath(arena, env);
+        const pins = try loadPins(arena, io, path);
+        for (pins.items) |p| {
+            const line = try std.fmt.allocPrint(arena, "{s}\t{s}\n", .{ p.id, p.hash });
+            writeStdout(line);
+        }
     } else {
         usage();
         return error.InvalidArguments;
@@ -1724,6 +2004,18 @@ test "sender relative paths are normalized and preserved" {
     try std.testing.expectError(error.InvalidPath, sendRelPath(a, "../escape", false));
     try std.testing.expectError(error.InvalidPath, sendRelPath(a, "a/../b", false));
     try std.testing.expectError(error.InvalidPath, sendRelPath(a, "a:b", false));
+}
+
+test "pin ids and local address scoring" {
+    try std.testing.expect(validPinId("vps"));
+    try std.testing.expect(validPinId("my-vps_1.local"));
+    try std.testing.expect(!validPinId(""));
+    try std.testing.expect(!validPinId("bad name"));
+    try std.testing.expect(!validPinId("a/b"));
+    try std.testing.expectEqual(@as(u8, 4), ipv4Score(.{ 203, 0, 113, 5 }, false));
+    try std.testing.expectEqual(@as(u8, 0), ipv4Score(.{ 192, 168, 1, 2 }, false));
+    try std.testing.expectEqual(@as(u8, 1), ipv4Score(.{ 192, 168, 1, 2 }, true));
+    try std.testing.expectEqual(@as(u8, 0), ipv4Score(.{ 127, 0, 0, 1 }, true));
 }
 
 test "manifest, chunk mapping, and bitmap request round trip" {

@@ -14,6 +14,13 @@ mwarp receive --out ./downloads
 
 # Sender (local PC): copy the printed hash and send files or directories
 mwarp send 'm1_AQ0x...' file.zip folder/
+
+# Long-running receiver with a stable hash (supervisor-friendly foreground process)
+mwarp receive --daemon --out /home/xanza/downloads
+
+# On the sender: save the VPS hash once, then send by name
+mwarp pin vps 'm1_AQ0x...'
+mwarp send --id vps database-export.sqlite
 ```
 
 `mwarp receive` listens on TCP port `9348` by default and prints:
@@ -35,11 +42,19 @@ Options for `mwarp receive`:
 | `--resume` | Verify and keep completed 64 KiB chunks from existing `.mwarp-part` files. |
 | `--host HOST` | Optional override for the advertised hostname or IP. Normally not needed. |
 | `--bind ADDR` | Local listen address. Default `0.0.0.0`. |
+| `--daemon` | Stay running in the foreground and accept transfer batches one after another. |
+| `--state FILE` | Persist/load the receiver's stable transfer hash in FILE. Default for `--daemon`: `<config-dir>/receive.state`. |
+| `--reset` | With `--state`/`--daemon`: generate a new token/hash and overwrite the state file. |
 
 Other commands:
 
 - `mwarp --version` / `mwarp -V`: print the version.
 - `mwarp send <transfer-hash> <file-or-dir>...`: connect outbound to the receiver and send the listed files and directories.
+- `mwarp s ...` is an alias for `mwarp send ...`; `mwarp r ...` is an alias for `mwarp receive ...`.
+- `mwarp send --id NAME <file-or-dir>...`: use a saved hash by name.
+- `mwarp pin NAME <transfer-hash>`: save or replace a named device hash.
+- `mwarp unpin NAME`: remove a saved hash.
+- `mwarp pins`: list saved names and hashes.
 
 The hash payload is `m1_` followed by unpadded URL-safe base64 of: version byte `1`, host length byte, host UTF-8 bytes, big-endian port `u16`, 16-byte random token, and connection count byte. Treat the whole hash as a secret: the random token is the transfer capability and key material. Both sides must run this version; the protocol is not compatible with older tracker/UDP releases.
 
@@ -53,6 +68,45 @@ When `--host` is omitted, the receiver selects the address to advertise automati
 4. If those are unavailable, fall back to a private local IPv4 address (useful on a LAN or offline network). `--host` overrides all of the above if automatic selection picks the wrong interface.
 
 The sender resolves a hostname in the hash using Zig's `HostName.connect` (happy-eyeballs/DNS support) or parses an IP literal directly.
+
+## Daemon receiver and pinned IDs
+
+`mwarp receive --daemon` is a foreground process intended for process runners such as Supervisor. It binds once, loads or creates a stable transfer hash, prints it, and accepts transfer batches forever. It does not fork into the background. A failed or disconnected transfer logs an error, keeps verified `.mwarp-part` state, and the daemon waits for the next sender. Only one batch is processed at a time.
+
+On first start the daemon creates the state file with a new random token and detected public host. On restart it reuses the same host, port, token, and connection count, so the printed transfer hash stays stable. If `--port`, `--connections`, or `--host` is passed while a state file exists, it must match the saved values or startup fails with `StateMismatch`. Use `--reset` to create a new identity (all pinned senders must then be updated). The state file is written atomically and contains the transfer secret, so it is created with mode `0600` on POSIX.
+
+```sh
+# One-time: start the daemon (or let Supervisor start it), copy its hash
+mwarp receive --daemon --out /home/xanza/downloads
+
+# Sender PC: pin the hash under a short name
+mwarp pin vps 'm1_AQ0x...'
+
+# Send using the pinned device ID
+mwarp send --id vps database-export.sqlite
+mwarp send --id vps reports/q4.pdf
+```
+
+Saved pins live in `<config-dir>/ids` as `<name> <hash>` lines; the daemon state lives at `<config-dir>/receive.state`. Default config directories:
+
+- Linux/macOS: `$XDG_CONFIG_HOME/mwarp` or `~/.config/mwarp`
+- Windows: `%APPDATA%\mwarp` or `%USERPROFILE%\.mwarp`
+- Override for scripts/tests: `MWARP_CONFIG_DIR=/absolute/path`
+
+Supervisor example (foreground, restart on crash, logs to its own stdout/stderr):
+
+```ini
+[program:mwarp]
+command=/home/xanza/bin/mwarp receive --daemon --state /home/xanza/.config/mwarp/vps.state --out /home/xanza/downloads
+directory=/home/xanza
+autostart=true
+autorestart=true
+stopsignal=INT
+redirect_stderr=true
+stdout_logfile=/home/xanza/logs/mwarp.out.log
+```
+
+For cron-style invocation, omit `--daemon` and pass the same `--state FILE`; each run serves one batch with the stable hash and exits. Use a lock (for example `flock -n`) if cron invocations can overlap, because the port can only be bound by one receiver. For an always-on receiver, use Supervisor/systemd/OpenRC rather than cron.
 
 ## Folder structure
 
@@ -87,6 +141,7 @@ Empty files are supported. Duplicate output relative paths are rejected.
 - File contents, filenames, and manifests are encrypted and authenticated with ChaCha20-Poly1305. Each connection uses ephemeral X25519 keys for forward secrecy; secret keys and shared secrets are zeroed after use. Keys are not reused across connections or directions.
 - The receiver verifies every chunk with the sender's SHA-256 digest before writing it. The digest is carried inside the encrypted stream.
 - The 128-bit transfer token is the capability to join. It is embedded in the transfer hash and must be treated as a secret; send the hash over a channel at least as private as the files.
+- A `--daemon` receiver keeps the same token in its state file across restarts so `--id` pins remain valid. Anyone with that hash can send files to the daemon whenever it is running, so protect the state file and pin file (`0600` on POSIX) and use `--reset` to rotate the identity.
 - The receiver listens on a public TCP port. A scanner can open a connection but cannot authenticate without the token; silent or malformed connections are timed out/closed and do not abort the listener. The transfer token is never sent in plaintext.
 - There is no external metadata leak to a tracker or DHT. If automatic public address lookup is needed, the receiver contacts an HTTPS IP-echo service with its public IP query only; no file names, contents, or token are sent. Use `--host` or a host with a public local interface to avoid this lookup entirely.
 
@@ -101,11 +156,12 @@ Verified cross-compilation with Zig 0.16.0 for:
 ## Limitations
 
 - The sender must be able to reach the receiver's listening TCP port. This is the intended direction for a PC behind NAT connecting to a public VPS. No home-router port forwarding or relay is required. The receiving endpoint must allow inbound TCP on the chosen port.
+- High connection counts (`--connections 32`) open that many sockets and worker threads on each side. Workers use explicit bounded stacks so 32 connections stay lightweight on both Windows and Linux.
 - Automatic host detection chooses a public local interface or asks an HTTPS echo service. If neither works (restricted network or ambiguous interface), pass `--host HOST` once; no IP is normally needed.
 - There is no NAT traversal, UDP hole punching, tracker, DHT, relay, or seeding/swarm mode.
 - `--resume` state uses full 64 KiB chunk boundaries; a completed final file is replaced by a new transfer, not reused.
 - Connections are not automatically re-established mid-transfer. Re-run the receiver with `--resume` after a failure.
-- The listener handles one transfer batch per invocation and exits.
+- Without `--daemon` the listener handles one transfer batch and exits. `--daemon` handles batches sequentially until stopped.
 
 ## Build & test
 
@@ -113,7 +169,7 @@ Verified cross-compilation with Zig 0.16.0 for:
 zvm use 0.16.0
 zig build
 zig build test
-zig build -Dversion=0.14
+zig build -Dversion=0.15
 zig build -Dtarget=x86_64-linux-musl
 zig build -Dtarget=x86_64-windows.win7-gnu
 zig build -Dtarget=aarch64-macos-none
