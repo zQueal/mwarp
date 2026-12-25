@@ -1486,10 +1486,19 @@ fn runListen(arena: std.mem.Allocator, allocator: std.mem.Allocator, io: Io, opt
                 if (line.len == 0) return error.InvalidState;
                 const saved = try parseTicket(arena, line);
                 if (opts.host) |h| {
-                    if (!std.mem.eql(u8, h, saved.host)) return error.StateMismatch;
+                    if (!std.mem.eql(u8, h, saved.host)) {
+                        warn("state file {s} advertises host {s}, not {s}; use --reset to create a new transfer hash (existing pins must be updated)\n", .{ state_path, saved.host, h });
+                        return error.StateMismatch;
+                    }
                 }
-                if (opts.port_set and opts.port != saved.port) return error.StateMismatch;
-                if (opts.connections_set and opts.connections != saved.connections) return error.StateMismatch;
+                if (opts.port_set and opts.port != saved.port) {
+                    warn("state file {s} uses port {d}, not {d}; use --reset to create a new transfer hash (existing pins must be updated)\n", .{ state_path, saved.port, opts.port });
+                    return error.StateMismatch;
+                }
+                if (opts.connections_set and opts.connections != saved.connections) {
+                    warn("state file {s} uses {d} connection(s), not {d}; use --reset to create a new transfer hash (existing pins must be updated)\n", .{ state_path, saved.connections, opts.connections });
+                    return error.StateMismatch;
+                }
                 loaded = true;
                 token = saved.token;
                 host = saved.host;

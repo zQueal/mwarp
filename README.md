@@ -75,6 +75,16 @@ The sender resolves a hostname in the hash using Zig's `HostName.connect` (happy
 
 On first start the daemon creates the state file with a new random token and detected public host. On restart it reuses the same host, port, token, and connection count, so the printed transfer hash stays stable. If `--port`, `--connections`, or `--host` is passed while a state file exists, it must match the saved values or startup fails with `StateMismatch`. Use `--reset` to create a new identity (all pinned senders must then be updated). The state file is written atomically and contains the transfer secret, so it is created with mode `0600` on POSIX.
 
+Changing the connection count or port requires rotating the identity:
+
+```sh
+# VPS: create a new stable hash using 32 connections
+mwarp receive --daemon --reset --connections 32
+
+# PC: replace the old pinned hash with the newly printed hash
+mwarp pin vps 'm1_AQ0x...'
+```
+
 ```sh
 # One-time: start the daemon (or let Supervisor start it), copy its hash
 mwarp receive --daemon --out /home/xanza/downloads
@@ -169,7 +179,7 @@ Verified cross-compilation with Zig 0.16.0 for:
 zvm use 0.16.0
 zig build
 zig build test
-zig build -Dversion=0.15
+zig build -Dversion=0.15.1
 zig build -Dtarget=x86_64-linux-musl
 zig build -Dtarget=x86_64-windows.win7-gnu
 zig build -Dtarget=aarch64-macos-none
