@@ -1,86 +1,96 @@
-# mwarp (mini-warp)
+# mwarp
 
-Dead simple direct encrypted file transfer over a BitTorrent rendezvous. No central file relay: [PrivTracker](https://privtracker.com) only introduces peers; file bytes go straight from sender to receiver, encrypted end to end. Optional BitTorrent DHT and STUN/ICE handle trackerless discovery and NAT hole punching.
+Direct encrypted file transfer over parallel TCP connections.
+
+The receiver runs on a reachable host (for example a VPS). It listens and prints a transfer code. The sender runs on the local machine, dials out to the receiver using that code, and pushes the files. There is no tracker, no DHT, no UDP hole punching, and no relay. The only network path is the direct TCP connection from the sender to the receiver.
 
 Built with **Zig 0.16.0**, stdlib only (zero dependencies).
 
 ## Usage
 
 ```sh
-mwarp --version
-mwarp send file.zip file2.zip
-mwarp send folder/
-mwarp send --seed folder/
-mwarp get  <transfer-code>
-mwarp get  --resume --out /path/to/dir <transfer-code>
-mwarp get  --seed --out /path/to/dir <transfer-code>
-mwarp relay [--port N]
+# Receiver (VPS): listen on a TCP port and print a transfer code
+mwarp get --listen --host 185.44.65.192 --port 9348 --out ./downloads
+
+# Sender (local PC): connect outbound and send files or directories
+mwarp send 'mwarp:185.44.65.192:9348:xxxxxxxx-xxxxxxxx-xxxxxxxx-xxxxxxxx:4' file.zip folder/
 ```
 
-Common options (both subcommands):
+`--host` is the hostname or IP address the sender should connect to. It can be a DNS name (`xno.one`), an IPv4 address, or an IPv6 address (`::1`). The receiver listens on `0.0.0.0` by default; use `--bind` to choose a local address. If `--bind` is a specific non-wildcard address and `--host` is omitted, the ticket uses the bind address. A wildcard bind without `--host` produces a local-only ticket and prints a warning.
+
+Options for `mwarp get --listen`:
 
 | Flag | Meaning |
 | --- | --- |
-| `--seed` | `send`: stay alive serving repeated downloads until killed. `get`: after downloading, stay alive seeding the received files to others using the same code. |
-| `--resume` | `get` only: continue interrupted files from `<name>.mwarp-part` files. |
-| `--port N` | Bind a fixed TCP listening port (useful with manual port forwarding). |
-| `--out DIR` | `get` only: write received files into an existing directory. |
-| `--tracker URL` | Use a custom tracker base URL (default `https://privtracker.com`). Must serve `/{room}/announce` with BitTorrent compact-peer responses. |
-| `--stun HOST:PORT` | Override the STUN server (default: hardcoded public STUN IPs, no DNS required). |
-| `--relay HOST:PORT` | Use a self-hosted `mwarp relay` server for symmetric-NAT peers. |
-| `--no-nat`, `--no-dht`, `--no-ice` | Disable automatic NAT port mapping, DHT fallback, or ICE hole punching. |
+| `--listen` | Receive one transfer batch by listening for the sender. Required. |
+| `--host HOST` | Address (name or IP) printed in the transfer code for the sender to connect to. |
+| `--bind ADDR` | Local listen address. Default `0.0.0.0`. |
+| `--port N` | TCP listen port. Default `9348`. `0` chooses an ephemeral port. |
+| `--connections N` | Number of parallel TCP connections to use. `1`–`32`, default `4`. Encoded in the transfer code. |
+| `--out DIR` | Existing directory to write received files into. Default `.`. |
+| `--resume` | Verify and keep completed 64 KiB chunks from existing `.mwarp-part` files. |
+
+Other commands:
+
+- `mwarp --version` / `mwarp -V`: print the version.
+- `mwarp send <transfer-code> <file-or-dir>...`: connect to the receiver and send the listed files and directories. All connections, manifests, paths, and chunks are authenticated and encrypted.
+
+The transfer code is a single copyable string:
+
+```text
+mwarp:HOST:PORT:TOKEN:CONNECTIONS
+```
+
+Example: `mwarp:185.44.65.192:9348:dd4799a9-c8e5f239-592e966f-b479a83f:4`. IPv6 literals are bracketed, for example `mwarp:[::1]:9348:...:4`. Treat the code as a secret: the 128-bit random token inside it is the transfer key material. Both sides must run this version; the protocol is not compatible with the old tracker/UDP releases.
 
 ## Folder structure
 
-File arguments land directly in the receiver's output directory (`file.zip` → `./file.zip`). Directory arguments preserve the **folder itself** and everything inside it (`mwarp send photos/` → `./photos/...` on the receiver, including all subdirectories). Multiple files and directories can be mixed in one command.
-`mwarp send .` sends the current directory's contents directly into the receiver's output directory.
+File arguments land directly in the receiver's output directory (`file.zip` → `./file.zip`). Directory arguments preserve the folder itself and everything inside it (`mwarp send <code> photos/` → `./photos/...`, including subdirectories). Multiple files and directories can be mixed in one command. `mwarp send <code> .` sends the current directory's contents directly into the receiver's output directory.
+
+Empty files are supported. Duplicate output relative paths are rejected.
 
 ## How it works
 
-1. 128 bits of OS randomness produce the transfer code (`XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX`). When STUN succeeds, a masked 6-byte ICE reflexive `IP:port` is appended as a final 12-hex-character group so the receiver punches to the sender's exact UDP mapping even when TCP/HTTP and UDP egress use different public IPs. The code is both the rendezvous capability and part of the key derivation; it is generated fresh per send and never logged.
-2. A deterministic 20-byte `info_hash` is derived from the code. Sender announces to `https://privtracker.com/<room>/announce` and listens on a TCP port.
-3. Receiver announces with the same code, gets up to 30 peers from the tracker, and connects to the **entire reachable swarm**. The manifest comes from one peer, then all missing 64 KiB chunks are distributed round-robin across every connected peer in parallel; failed chunks are retried on remaining rounds. If the tracker has no peers, it falls back to BitTorrent DHT (`get_peers` against public bootstrap nodes, bounded iterative lookup).
-4. Both sides do an ephemeral X25519 key exchange; the session key is `HKDF-SHA256(salt=code, ikm=ECDH)` (forward secrecy). Ephemeral secrets are wiped immediately.
-5. Sender streams one encrypted manifest (relative paths and sizes), then the requested 64 KiB chunk frames `[file_idx, offset, len, data]` as ChaCha20-Poly1305 records with monotonic counter nonces, then an end marker. Every byte including filenames is authenticated.
-6. Default mode: sender sends `event=stopped` and exits. **No seeding by default.** `--seed` keeps `send` or `get` alive until killed. `Ctrl+C` / `SIGTERM` exits immediately on all platforms (`_exit`/`exit_group`/`RtlExitUserProcess`), since blocking `std.Io` syscalls retry on `EINTR`.
-7. Dual-stack IPv4/IPv6 listeners: mwarp announces the same port for both families and parses PrivTracker `peers` and `peers6`. Global IPv6 connects directly with no NAT traversal.
-8. NAT traversal: automatic NAT-PMP or UPnP IGD port mapping on startup; UDP hole punching runs first and carries the same encrypted stream over a reliable UDP session (selective-repeat ARQ, 1400-byte payloads, window up to 4096 packets, slow-start congestion window, adaptive RTT-based retransmit timer, duplicate-ACK fast retransmit, delayed ACKs, 4 MiB socket buffers). The send stream is pipelined: encrypted frames are queued up to the congestion window instead of waiting one round trip per frame. Default STUN uses hardcoded IPs (no DNS dependency) and probes two servers to detect symmetric NAT. Punching is bidirectional (full-ICE style): the receiver publishes its reflexive port in the tracker's `-ice` room and punches for several seconds, while the sender polls that room and punches back from its STUN socket, opening restricted-cone NATs on both sides. The receiver learns the sender's actual source mapping from incoming packets (handles symmetric NAT when one peer has a public address). For symmetric NAT without IPv6, both sides can optionally use `--relay HOST:PORT` pointing at a self-hosted `mwarp relay` (sees only ciphertext, IPs, and the token).
+1. The receiver binds a TCP listener, generates a random 128-bit token, and prints the transfer code. No outbound connection or third-party service is needed.
+2. The sender resolves the host from the code and opens `CONNECTIONS` TCP connections to the receiver. Connections are opened sequentially (avoids a Zig 0.16 Windows concurrent-connect issue), then each connection is served by its own thread.
+3. On every connection both sides perform an X25519 key exchange with a protocol magic header. The shared secret and token are expanded with HKDF-SHA256 into **two separate keys per connection**: one for sender→receiver data and one for receiver→sender control. Each direction has its own nonce counter, so the two directions never reuse a ChaCha20-Poly1305 key/nonce pair. A wrong token fails authentication, not silently falls back.
+4. The receiver first authenticates one connection and fetches the manifest (relative paths and sizes), then verifies the manifest on every other connection. Paths are validated against absolute paths, `..`, separators, drive prefixes, and NUL bytes; duplicate relative paths are rejected. A malformed, silent, or wrong-token connection is closed and the listener waits for a valid sender. Handshakes have a 15-second watchdog timeout.
+5. The receiver prepares `.mwarp-part` and `.mwarp-part.sha` files, computes the chunk bitmap of verified chunks (for `--resume`), and sends a request on each connection. Global 64 KiB chunks are striped across the connections: connection `i` serves chunks `g` where `g % N == i`. Each connection is a reliable TCP stream, so the kernel handles retransmission, congestion control, ordering, and large transfer windows.
+6. The sender reads files with positional reads and sends, for each assigned chunk, a 48-byte header (`file_idx`, `offset`, `len`, SHA-256 digest) followed by the chunk bytes, encrypted with ChaCha20-Poly1305. The receiver checks that the header matches the exact expected chunk from the manifest and verifies the SHA-256 digest before writing the data. A hash mismatch aborts the transfer and leaves the unverified chunk out of the verified prefix.
+7. The receiver writes chunks positionally and records each accepted chunk's digest in the `.sha` sidecar. Each connection worker caches its open part and hash file handles, avoiding open/close overhead on every 64 KiB chunk. After all workers finish, every chunk must be marked complete and every part file must have the exact manifest size; parts are then renamed atomically to their final names and sidecars deleted.
 
-## Multiple files and failures
+## Reliability and resume
 
-- One TCP (or reliable UDP) connection per chosen peer and one tracker announce for the whole transfer. 1200+ files tested; manifest is ~50 bytes/file (8 MiB cap).
-- Receiver writes `<name>.mwarp-part` plus a per-chunk SHA-256 sidecar `<name>.mwarp-part.sha`, and atomically renames on completion. On any error (bad AEAD tag, disconnect, read/write failure), completed files stay and partial files remain for `--resume`.
-- `--resume` sends only chunk indexes already verified in `<name>.mwarp-part` (hashed in `<name>.mwarp-part.sha`); verified chunks are skipped across the swarm and corrupted chunks are re-downloaded. Unrelated files in `--out` are never reported to the sender; already-renamed final files are re-downloaded on resume.
-- No general retry between transfers. With `--seed`, simply re-run `mwarp get <code>`; otherwise re-run `mwarp send` (new code).
-- Receiver updates one progress line in place once per second during ICE/TCP transfers (carriage return): `progress: <received>/<total> MiB (<pct>%) <speed> MiB/s`.
+- TCP provides reliable transport; there is no custom UDP ARQ and no `UdpTransferTimeout`.
+- `--resume` hashes every full 64 KiB chunk in `<name>.mwarp-part` against `<name>.mwarp-part.sha`, truncates to the last verified chunk boundary, and skips those chunks via a compact bitset request. A partial or corrupt chunk and its sidecar entry are discarded. Final renamed files are not reused as resume state; only `.mwarp-part` chunks are.
+- If a sidecar is missing but a part file exists, the part is truncated to zero. If a part is missing but a stale sidecar exists, the sidecar is truncated to zero. This prevents stale tails from corrupting a later resume.
+- Any failed connection or hash mismatch makes the receiver exit non-zero and keeps the verified part prefix. Re-run the receiver with `--resume` and a new transfer code to continue.
+- `Ctrl+C` / `SIGTERM` exits immediately on all platforms (Linux `exit_group`, macOS `_exit`, Windows `RtlExitUserProcess`), preserving completed part chunks for resume.
+- The receiver updates one progress line in place once per second:
+  `progress: <received>/<total> MiB (<pct>%) <speed> MiB/s`. The sender prints `transfer complete` only after its connections have finished serving their assigned chunks.
 
 ## Security model
 
-- Confidentiality, integrity, and forward secrecy for file contents and filenames. An attacker needs the code to join the swarm; a recorded stream cannot be decrypted later even if the code leaks, because ephemeral X25519 keys are discarded.
-- Open source by design: the code is a fresh random per-transfer capability, not a secret in the source. Pass it over a channel at least as private as the files. Never log it.
-- PrivTracker and DHT bootstrap nodes see IPs, room/info hashes, and timing, but never file contents. Hiding IP metadata requires Tor/proxy (not implemented).
-- A malicious tracker can deny service or log metadata, but cannot decrypt transfers without the code.
-- `--seed` publishes the code for the process lifetime; use it only for non-sensitive files when sharing openly.
-- `get --seed` re-serves only the files received in that transfer, never other files in `--out`.
+- File contents, filenames, and manifests are encrypted and authenticated with ChaCha20-Poly1305. Each connection uses ephemeral X25519 keys for forward secrecy; secret keys and shared secrets are zeroed after use. Keys are not reused across connections or directions.
+- The receiver verifies every chunk with the sender's SHA-256 digest before writing it. The digest is carried inside the encrypted stream.
+- The 128-bit transfer token is the capability to join. It is printed as part of the transfer code and must be treated as a secret; send the code over a channel at least as private as the files.
+- The receiver listens on a public TCP port. A scanner can open a connection but cannot authenticate without the token; silent or malformed connections are timed out/closed and do not abort the listener. The transfer token is never sent in plaintext.
+- There is no external metadata leak to a tracker or DHT. The receiver's public endpoint is visible to peers that can reach the port, and the TCP connection metadata is visible to the network.
 
 ## Platform support
 
-Verified cross-compilation on Zig 0.16.0 for:
+Verified cross-compilation with Zig 0.16.0 for:
 
-- Windows 7 (`x86_64-windows.win7-gnu`), Windows 10/11 (`x86_64-windows.win10_cu-gnu`)
-- Linux (`x86_64-linux-musl`, `x86-linux-musl` static; `x86_64-linux-gnu` also works)
-- macOS (`x86_64-macos-none`, `aarch64-macos-none`)
-- 32-bit x86 builds: `x86-windows.win7-gnu` and `x86-linux-musl`. macOS has no 32-bit x86 target; its second architecture is Apple Silicon (`arm64`).
-
-Windows UDP readiness uses Winsock `select` with `WSAStartup`; POSIX uses `poll` with `O_NONBLOCK`. Signal handling uses `SetConsoleCtrlHandler` (Windows) and `SIGINT`/`SIGTERM` (POSIX).
+- Windows 7/10/11 x86 and x86_64 (`x86-windows.win7-gnu`, `x86_64-windows.win7-gnu`; Windows 10/11 also build with `x86_64-windows.win10_cu-gnu`)
+- Linux x86 and x86_64 static (`x86-linux-musl`, `x86_64-linux-musl`; glibc targets also work)
+- macOS x86_64 and arm64 (`x86_64-macos-none`, `aarch64-macos-none`)
 
 ## Limitations
 
-- ICE-lite direct punching works with cone NATs; symmetric NAT without global IPv6 cannot be reached directly and requires `--relay` or manual `--port` forwarding — mwarp detects and reports symmetric NAT. ICE and relay fallback serve one UDP peer per `send` invocation; TCP serves repeated peers under `--seed`.
-- Immediate `Ctrl+C` / `SIGTERM` exit means `--seed` does not send `event=stopped` or unmap NAT-PMP on interrupt; PrivTracker expires the peer within 16 minutes and NAT mappings expire by lease.
-- DHT uses BEP 5 `get_peers`/`announce_peer` with our own info_hash derivation; other BitTorrent clients cannot participate in a mwarp swarm.
-- DHT/STUN require outbound UDP internet access; failures are logged and TCP + PrivTracker continue.
-- NAT-PMP mapping refresh occurs on the announcer tick; router UPnP implementations vary.
+- The sender must be able to reach the receiver's listening TCP port. This is the intended reverse direction for a PC behind NAT connecting to a public VPS. No home-router port forwarding or relay is required. The VPS/endpoint must allow inbound TCP on the chosen port.
+- There is no NAT traversal, UDP hole punching, tracker, DHT, relay, or seeding/swarm mode. Those were removed because they cannot guarantee direct connectivity and added unreliable custom transport code.
+- `--resume` state uses full 64 KiB chunk boundaries; a completed final file is replaced by a new transfer, not reused.
+- Connections are not automatically re-established mid-transfer. Re-run the receiver with `--resume` after a failure.
 
 ## Build & test
 
@@ -88,8 +98,8 @@ Windows UDP readiness uses Winsock `select` with `WSAStartup`; POSIX uses `poll`
 zvm use 0.16.0
 zig build
 zig build test
-zig build -Dversion=0.12
-zig build -Dtarget=x86_64-windows.win7-gnu
+zig build -Dversion=0.13
 zig build -Dtarget=x86_64-linux-musl
+zig build -Dtarget=x86_64-windows.win7-gnu
 zig build -Dtarget=aarch64-macos-none
 ```
