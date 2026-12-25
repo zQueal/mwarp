@@ -56,7 +56,7 @@ Other commands:
 - `mwarp unpin NAME`: remove a saved hash.
 - `mwarp pins`: list saved names and hashes.
 
-The hash payload is `m1_` followed by unpadded URL-safe base64 of: version byte `1`, host length byte, host UTF-8 bytes, big-endian port `u16`, 16-byte random token, and connection count byte. Treat the whole hash as a secret: the random token is the transfer capability and key material. Both sides must run this version; the protocol is not compatible with older tracker/UDP releases.
+The hash payload is `m1_` followed by unpadded URL-safe base64 of: version byte `1`, host length byte, host UTF-8 bytes, big-endian port `u16`, 16-byte random token, and connection count byte. Treat the whole hash as a secret: the random token is the transfer capability and key material. Both sides must run v0.16 or newer for the dynamic work-queue protocol; v0.16 is not wire-compatible with v0.15.x or older tracker/UDP releases. Existing saved hashes and daemon state remain valid because the hash payload format did not change through v0.16.
 
 ## Automatic address detection
 
@@ -132,19 +132,20 @@ Empty files are supported. Duplicate output relative paths are rejected.
 2. The sender decodes the hash, resolves the host, and opens `CONNECTIONS` TCP connections to the receiver. Connections are opened sequentially, then each connection is served by its own thread.
 3. On every connection both sides perform an X25519 key exchange with a protocol magic header. The shared secret and token are expanded with HKDF-SHA256 into **two separate keys per connection**: one for sender→receiver data and one for receiver→sender control. Each direction has its own nonce counter, so the two directions never reuse a ChaCha20-Poly1305 key/nonce pair. A wrong token fails authentication.
 4. The receiver authenticates every connection by fetching and comparing the manifest (relative paths and sizes). Paths are validated against absolute paths, `..`, separators, drive prefixes, and NUL bytes; duplicate relative paths are rejected. Malformed, silent, or wrong-token connections are closed and ignored; the listener continues waiting for a valid sender. Handshakes have a 15-second watchdog timeout.
-5. The receiver prepares `.mwarp-part` and `.mwarp-part.sha` files, computes the chunk bitmap of verified chunks (for `--resume`), and sends a request on each connection. Global 64 KiB chunks are striped across the connections: connection `i` serves chunks where `g % N == i`. Each connection is a TCP stream, so the kernel handles retransmission, congestion control, ordering, and large windows.
-6. The sender reads files with positional reads and sends, for each assigned chunk, a 48-byte header (`file_idx`, `offset`, `len`, SHA-256 digest) followed by the chunk bytes, encrypted with ChaCha20-Poly1305. The receiver checks that the header matches the exact expected chunk from the manifest and verifies the SHA-256 digest before writing the data. A hash mismatch aborts that connection and leaves the unverified chunk out of the verified prefix.
-7. The receiver writes chunks positionally and records each accepted chunk's digest in the `.sha` sidecar. Each connection worker caches its open part and hash file handles, avoiding open/close overhead on every 64 KiB chunk. After all workers finish, every chunk must be complete and every part file must have the exact manifest size; parts are then renamed atomically to final names and sidecars deleted.
+5. The receiver prepares `.mwarp-part` and `.mwarp-part.sha` files, computes the bitmap of verified chunks (for `--resume`), and creates one shared work queue. Receiver workers pull batches of up to 16 pending chunks (1 MiB) from the queue and ask their sender connection to return exactly those chunks. Fast connections keep pulling; no connection is assigned a fixed stripe. This removes static-striping tail stragglers.
+6. The sender reads files with positional reads and sends, for each requested chunk, a 44-byte header (global chunk index, length, SHA-256 digest) followed by the chunk bytes, encrypted with ChaCha20-Poly1305. The receiver derives the expected file and offset from the global index and verifies the length and SHA-256 digest before writing. A hash mismatch is an error.
+7. Every connection has an 8-second stall watchdog. If a connection stops making progress, the receiver closes/cancels it, puts that worker's unfinished chunks back in the shared queue, and healthy connections finish them. The stalled sender connection is also closed by its watchdog. The sender treats the transfer as complete once a healthy connection receives the receiver's end message, even if a stalled connection reported an error during teardown.
+8. The receiver writes chunks positionally and records each accepted chunk's digest in the `.sha` sidecar. Each connection worker caches its open part and hash file handles, avoiding open/close overhead on every 64 KiB chunk. After all workers finish, every chunk must be complete and every part file must have the exact manifest size; parts are then renamed atomically to final names and sidecars deleted.
 
 ## Reliability and resume
 
 - TCP provides reliable transport; there is no custom UDP ARQ and no `UdpTransferTimeout`.
-- `--resume` hashes every full 64 KiB chunk in `<name>.mwarp-part` against `<name>.mwarp-part.sha`, truncates to the last verified chunk boundary, and skips those chunks via a compact bitset request. A partial or corrupt chunk and its sidecar entry are discarded. Final renamed files are not reused as resume state; only `.mwarp-part` chunks are.
+- `--resume` hashes every full 64 KiB chunk in `<name>.mwarp-part` against `<name>.mwarp-part.sha`, truncates to the last verified chunk boundary, and leaves those verified chunks out of the work queue. A partial or corrupt chunk and its sidecar entry are discarded. Final renamed files are not reused as resume state; only `.mwarp-part` chunks are.
 - If a sidecar is missing but a part file exists, the part is truncated to zero. If a part is missing but a stale sidecar exists, the sidecar is truncated to zero. This prevents stale tails from corrupting a later resume.
-- Any failed connection or hash mismatch makes the receiver exit non-zero and keeps the verified part prefix. Re-run `mwarp receive --resume --out DIR` (new hash) and send again to continue.
+- If a single connection stalls, the transfer recovers automatically by requeuing its unfinished chunks on healthy connections. If all connections fail or a hash mismatch is detected, the receiver fails the batch, keeps the verified part prefix, and exits non-zero (or in daemon mode waits for the next sender). Re-run `mwarp receive --resume --out DIR` and send again to continue.
 - `Ctrl+C` / `SIGTERM` exits immediately on all platforms (Linux `exit_group`, macOS `_exit`, Windows `RtlExitUserProcess`), preserving completed part chunks for resume.
 - The receiver updates one progress line in place once per second:
-  `progress: <received>/<total> MiB (<pct>%) <speed> MiB/s`. The sender prints `transfer complete` after its connections have finished serving their assigned chunks.
+  `progress: <received>/<total> MiB (<pct>%) <speed> MiB/s`. The sender prints `transfer complete` after the receiver confirms all chunks are complete.
 
 ## Security model
 
@@ -179,7 +180,7 @@ Verified cross-compilation with Zig 0.16.0 for:
 zvm use 0.16.0
 zig build
 zig build test
-zig build -Dversion=0.15.1
+zig build -Dversion=0.16
 zig build -Dtarget=x86_64-linux-musl
 zig build -Dtarget=x86_64-windows.win7-gnu
 zig build -Dtarget=aarch64-macos-none

@@ -10,7 +10,7 @@ const token_len = 16;
 const chunk_len = 64 * 1024;
 const tag_len = Aead.tag_length;
 const hash_len = 32;
-const chunk_header_len = 16 + hash_len;
+const chunk_header_len = 8 + 4 + hash_len; // global chunk index, length, SHA-256
 const max_manifest_len = 8 * 1024 * 1024;
 const max_request_len = 1024 * 1024;
 const max_connections: u8 = 32;
@@ -19,6 +19,9 @@ const default_port: u16 = 9348;
 const end_marker: u8 = 'M';
 const handshake_magic = "MWARP2\x00\x00";
 const request_version: u8 = 2;
+const work_batch_size = 16;
+const max_work_batch = 64;
+const stall_timeout_ms: u32 = 8_000;
 const label_s2c = "mwarp-v2-data";
 const label_c2s = "mwarp-v2-control";
 const worker_stack_size = 1024 * 1024;
@@ -554,6 +557,32 @@ fn readRequest(ch: *Channel, allocator: std.mem.Allocator) !ChunkRequest {
     return .{ .manifest_only = manifest_only, .peer_idx = peer_idx, .peer_count = peer_count, .skip_bits = skip };
 }
 
+const request_kind_manifest: u8 = 1;
+const request_kind_work: u8 = 2;
+const request_kind_end: u8 = 3;
+
+fn encodeWorkBatch(allocator: std.mem.Allocator, chunks: []const u64) ![]u8 {
+    if (chunks.len == 0 or chunks.len > max_work_batch) return error.InvalidRequest;
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(allocator);
+    try list.appendSlice(allocator, &.{ request_version, request_kind_work });
+    try appendInt(&list, allocator, u32, @intCast(chunks.len));
+    for (chunks) |g| try appendInt(&list, allocator, u64, g);
+    return list.toOwnedSlice(allocator);
+}
+
+fn sendWorkBatch(ch: *Channel, allocator: std.mem.Allocator, chunks: []const u64) !void {
+    const bytes = try encodeWorkBatch(allocator, chunks);
+    defer allocator.free(bytes);
+    try ch.writeAll(bytes);
+    try ch.flush();
+}
+
+fn sendEndMessage(ch: *Channel) !void {
+    try ch.writeAll(&.{ request_version, request_kind_end });
+    try ch.flush();
+}
+
 fn isSkipped(bits: []const u8, g: u64) bool {
     const byte = g / 8;
     if (byte >= bits.len) return false;
@@ -899,10 +928,119 @@ fn manifestsEqual(a: []const ManifestFile, b: []const ManifestFile) bool {
     return true;
 }
 
-fn serveOne(allocator: std.mem.Allocator, link: *Link, token: [token_len]u8, files: []const FileEntry) !void {
-    defer link.close();
+const SendState = struct {
+    receiver_finished: std.atomic.Value(bool) = .init(false),
+};
+
+const WorkerWatch = struct {
+    io: Io,
+    stream: Io.net.Stream,
+    active: std.atomic.Value(bool) = .init(false),
+    last_progress: std.atomic.Value(u32) = .init(0),
+    done: std.atomic.Value(bool) = .init(false),
+    expired: bool = false,
+    closed: bool = false,
+};
+
+fn watchWorker(w: *WorkerWatch) void {
+    while (true) {
+        if (w.done.load(.acquire)) return;
+        std.Io.sleep(w.io, .{ .nanoseconds = 100 * std.time.ns_per_ms }, .awake) catch return;
+        if (w.done.load(.acquire)) return;
+        if (!w.active.load(.acquire)) continue;
+        const last = w.last_progress.load(.acquire);
+        if (nowMsU32(w.io) -% last <= stall_timeout_ms) continue;
+        w.expired = true;
+        if (builtin.os.tag == .windows) {
+            w.stream.close(w.io);
+            w.closed = true;
+        } else {
+            w.stream.shutdown(w.io, .both) catch {};
+        }
+        return;
+    }
+}
+
+fn releaseWorkerLink(link: *Link, watch: *WorkerWatch) void {
+    if (watch.expired and watch.closed) link.abandon() else link.close();
+}
+
+const WorkQueue = struct {
+    allocator: std.mem.Allocator,
+    done: []std.atomic.Value(bool),
+    completed: std.atomic.Value(u32),
+    nchunks: u64,
+    next: u64 = 0,
+    retry: std.ArrayList(u64) = .empty,
+    lock: SpinLock = .{},
+
+    fn init(allocator: std.mem.Allocator, done: []std.atomic.Value(bool)) !WorkQueue {
+        if (done.len > std.math.maxInt(u32)) return error.TransferTooLarge;
+        var initial: u32 = 0;
+        for (done) |d| {
+            if (d.load(.acquire)) initial += 1;
+        }
+        var queue: WorkQueue = .{
+            .allocator = allocator,
+            .done = done,
+            .completed = std.atomic.Value(u32).init(initial),
+            .nchunks = @intCast(done.len),
+        };
+        try queue.retry.ensureTotalCapacity(allocator, work_batch_size * @as(usize, max_connections));
+        return queue;
+    }
+
+    fn deinit(self: *WorkQueue) void {
+        self.retry.deinit(self.allocator);
+    }
+
+    fn allDone(self: *const WorkQueue) bool {
+        return @as(u64, self.completed.load(.acquire)) == self.nchunks;
+    }
+
+    fn takeBatch(self: *WorkQueue, out: *[work_batch_size]u64) usize {
+        self.lock.lock();
+        defer self.lock.unlock();
+        var n: usize = 0;
+        while (n < work_batch_size) {
+            var g: u64 = undefined;
+            if (self.retry.items.len > 0) {
+                g = self.retry.pop().?;
+                if (self.done[@intCast(g)].load(.acquire)) continue;
+            } else if (self.next < self.nchunks) {
+                g = self.next;
+                self.next += 1;
+                if (self.done[@intCast(g)].load(.acquire)) continue;
+            } else break;
+            out[n] = g;
+            n += 1;
+        }
+        return n;
+    }
+
+    fn requeue(self: *WorkQueue, chunks: []const u64) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        for (chunks) |g| {
+            if (!self.done[@intCast(g)].load(.acquire)) {
+                self.retry.appendAssumeCapacity(g);
+            }
+        }
+    }
+};
+
+fn serveOne(
+    allocator: std.mem.Allocator,
+    link: *Link,
+    token: [token_len]u8,
+    files: []const FileEntry,
+    state: *SendState,
+    watch: *WorkerWatch,
+) !void {
     const ch = try Channel.initSender(allocator, link, token);
     defer ch.deinit();
+    watch.last_progress.store(nowMsU32(link.io), .release);
+    watch.active.store(false, .release);
 
     const manifest_files = try allocator.alloc(ManifestFile, files.len);
     defer allocator.free(manifest_files);
@@ -917,93 +1055,134 @@ fn serveOne(allocator: std.mem.Allocator, link: *Link, token: [token_len]u8, fil
     var file: Io.File = undefined;
     defer if (open_idx != std.math.maxInt(usize)) file.close(link.io);
     const nchunks = totalChunks(manifest_files);
-    const expected_bitmap_len = std.math.cast(usize, (nchunks + 7) / 8) orelse return error.TooManyChunks;
 
     while (true) {
-        const req = readRequest(ch, allocator) catch |err| switch (err) {
-            error.EndOfStream => return error.PeerClosedEarly,
-            else => return err,
-        };
-        defer allocator.free(req.skip_bits);
-        try ch.writeAll(&hdr);
-        try ch.writeAll(manifest);
-        try ch.flush();
-        if (req.manifest_only) {
-            try ch.writeAll(&.{end_marker});
-            try ch.flush();
-            continue;
+        var head: [2]u8 = undefined;
+        try readAll(ch, &head);
+        watch.last_progress.store(nowMsU32(link.io), .release);
+        watch.active.store(true, .release);
+        if (head[0] != request_version) return error.InvalidRequest;
+        switch (head[1]) {
+            request_kind_manifest => {
+                var buf: [12]u8 = undefined;
+                try readAll(ch, &buf);
+                const peer_idx = std.mem.readInt(u32, buf[0..4], .big);
+                const peer_count = std.mem.readInt(u32, buf[4..8], .big);
+                const bitmap_len = std.mem.readInt(u32, buf[8..12], .big);
+                if (peer_idx != 0 or peer_count != 1 or bitmap_len != 0) return error.InvalidRequest;
+                try ch.writeAll(&hdr);
+                try ch.writeAll(manifest);
+                try ch.writeAll(&.{end_marker});
+                try ch.flush();
+                watch.last_progress.store(nowMsU32(link.io), .release);
+                watch.active.store(false, .release);
+            },
+            request_kind_work => {
+                var cbuf: [4]u8 = undefined;
+                try readAll(ch, &cbuf);
+                const count = std.mem.readInt(u32, &cbuf, .big);
+                if (count == 0 or count > max_work_batch) return error.InvalidRequest;
+                var gbuf: [max_work_batch * 8]u8 = undefined;
+                try readAll(ch, gbuf[0 .. @as(usize, count) * 8]);
+                var idx: usize = 0;
+                while (idx < count) : (idx += 1) {
+                    const g = std.mem.readInt(u64, gbuf[idx * 8 ..][0..8], .big);
+                    if (g >= nchunks) return error.InvalidChunk;
+                    const c = try chunkAt(manifest_files, g);
+                    if (c.file_idx != open_idx) {
+                        if (open_idx != std.math.maxInt(usize)) file.close(link.io);
+                        file = try Io.Dir.cwd().openFile(link.io, files[c.file_idx].path, .{});
+                        open_idx = c.file_idx;
+                    }
+                    const n = try file.readPositionalAll(link.io, file_buf[0..c.len], c.offset);
+                    if (n != c.len) return error.UnexpectedEndOfFile;
+                    var digest: [hash_len]u8 = undefined;
+                    std.crypto.hash.sha2.Sha256.hash(file_buf[0..c.len], &digest, .{});
+                    var cheader: [chunk_header_len]u8 = undefined;
+                    std.mem.writeInt(u64, cheader[0..8], g, .big);
+                    std.mem.writeInt(u32, cheader[8..12], c.len, .big);
+                    @memcpy(cheader[12..chunk_header_len], &digest);
+                    try ch.writeAll(&cheader);
+                    try ch.writeAll(file_buf[0..c.len]);
+                    watch.last_progress.store(nowMsU32(link.io), .release);
+                }
+                try ch.flush();
+                watch.last_progress.store(nowMsU32(link.io), .release);
+                watch.active.store(false, .release);
+            },
+            request_kind_end => {
+                state.receiver_finished.store(true, .release);
+                return;
+            },
+            else => return error.InvalidRequest,
         }
-        if (req.skip_bits.len != expected_bitmap_len) return error.InvalidRequest;
-        var g: u64 = 0;
-        while (g < nchunks) : (g += 1) {
-            if (g % req.peer_count != req.peer_idx or isSkipped(req.skip_bits, g)) continue;
-            const c = try chunkAt(manifest_files, g);
-            if (c.file_idx != open_idx) {
-                if (open_idx != std.math.maxInt(usize)) file.close(link.io);
-                file = try Io.Dir.cwd().openFile(link.io, files[c.file_idx].path, .{});
-                open_idx = c.file_idx;
-            }
-            const n = try file.readPositionalAll(link.io, file_buf[0..c.len], c.offset);
-            if (n != c.len) return error.UnexpectedEndOfFile;
-            var digest: [hash_len]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(file_buf[0..c.len], &digest, .{});
-            var cheader: [chunk_header_len]u8 = undefined;
-            std.mem.writeInt(u32, cheader[0..4], c.file_idx, .big);
-            std.mem.writeInt(u64, cheader[4..12], c.offset, .big);
-            std.mem.writeInt(u32, cheader[12..16], c.len, .big);
-            @memcpy(cheader[16..chunk_header_len], &digest);
-            try ch.writeAll(&cheader);
-            try ch.writeAll(file_buf[0..c.len]);
-        }
-        try ch.writeAll(&.{end_marker});
-        try ch.finish();
-        return;
     }
 }
 
-fn receiveDataSession(
+fn removePending(pending: []u64, pending_count: *usize, g: u64) void {
+    var i: usize = 0;
+    while (i < pending_count.*) : (i += 1) {
+        if (pending[i] == g) {
+            pending[i] = pending[pending_count.* - 1];
+            pending_count.* -= 1;
+            return;
+        }
+    }
+}
+
+fn receiveWorkSession(
     allocator: std.mem.Allocator,
     ch: *Channel,
     writer: *ChunkWriter,
-    req: ChunkRequest,
     expected: []const ManifestFile,
-    done: []std.atomic.Value(bool),
-    progress: ?*Progress,
+    queue: *WorkQueue,
+    progress: *Progress,
+    watch: *WorkerWatch,
+    pending: []u64,
+    pending_count: *usize,
 ) !void {
-    try sendRequest(ch, allocator, req);
-    const files = try readManifestFromChannel(allocator, ch);
-    defer freeManifestFiles(allocator, files);
-    if (!manifestsEqual(expected, files)) return error.ManifestMismatch;
-
+    const io = ch.link.io;
+    var batch: [work_batch_size]u64 = undefined;
     var buf: [chunk_len]u8 = undefined;
-    const nchunks = totalChunks(expected);
-    const bit_count = std.math.cast(usize, (nchunks + 7) / 8) orelse return error.TooManyChunks;
-    if (req.skip_bits.len != bit_count) return error.InvalidRequest;
-    var g: u64 = 0;
-    while (g < nchunks) : (g += 1) {
-        if (g % req.peer_count != req.peer_idx or isSkipped(req.skip_bits, g)) continue;
-        const expected_ref = try chunkAt(expected, g);
-        var cheader: [chunk_header_len]u8 = undefined;
-        try readAll(ch, &cheader);
-        const fidx = std.mem.readInt(u32, cheader[0..4], .big);
-        const off = std.mem.readInt(u64, cheader[4..12], .big);
-        const len = std.mem.readInt(u32, cheader[12..16], .big);
-        if (fidx != expected_ref.file_idx or off != expected_ref.offset or len != expected_ref.len) return error.InvalidChunk;
-        if (len == 0 or len > chunk_len) return error.InvalidChunk;
-        try readAll(ch, buf[0..len]);
-        var digest: [hash_len]u8 = undefined;
-        @memcpy(&digest, cheader[16..chunk_header_len]);
-        var actual: [hash_len]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(buf[0..len], &actual, .{});
-        if (!std.mem.eql(u8, &digest, &actual)) return error.ChunkHashMismatch;
-        if (g >= done.len) return error.InvalidChunk;
-        try writer.write(expected_ref, buf[0..len], &digest);
-        done[@intCast(g)].store(true, .release);
-        if (progress) |p| p.add(len);
+    while (!queue.allDone()) {
+        const count = queue.takeBatch(&batch);
+        if (count == 0) {
+            try std.Io.sleep(io, .{ .nanoseconds = 20 * std.time.ns_per_ms }, .awake);
+            continue;
+        }
+        @memcpy(pending[0..count], batch[0..count]);
+        pending_count.* = count;
+        watch.last_progress.store(nowMsU32(io), .release);
+        watch.active.store(true, .release);
+        try sendWorkBatch(ch, allocator, batch[0..count]);
+        for (batch[0..count]) |g| {
+            var cheader: [chunk_header_len]u8 = undefined;
+            try readAll(ch, &cheader);
+            const hg = std.mem.readInt(u64, cheader[0..8], .big);
+            const len = std.mem.readInt(u32, cheader[8..12], .big);
+            if (hg != g) return error.InvalidChunk;
+            const c = try chunkAt(expected, g);
+            if (len != c.len or len == 0 or len > chunk_len) return error.InvalidChunk;
+            var digest: [hash_len]u8 = undefined;
+            @memcpy(&digest, cheader[12..chunk_header_len]);
+            try readAll(ch, buf[0..len]);
+            var actual: [hash_len]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(buf[0..len], &actual, .{});
+            if (!std.mem.eql(u8, &digest, &actual)) return error.ChunkHashMismatch;
+            if (!queue.done[@intCast(g)].load(.acquire)) {
+                try writer.write(c, buf[0..len], &digest);
+                if (!queue.done[@intCast(g)].swap(true, .acq_rel)) {
+                    _ = queue.completed.fetchAdd(1, .acq_rel);
+                    progress.add(len);
+                }
+            }
+            removePending(pending, pending_count, g);
+            watch.last_progress.store(nowMsU32(io), .release);
+        }
+        watch.active.store(false, .release);
     }
-    var marker: [1]u8 = undefined;
-    try readAll(ch, &marker);
-    if (marker[0] != end_marker) return error.TruncatedTransfer;
+    watch.active.store(false, .release);
+    try sendEndMessage(ch);
 }
 
 // ---------------------------------------------------------------------------
@@ -1073,6 +1252,11 @@ fn nowMs(io: Io) i64 {
     return Io.Timestamp.now(io, .real).toMilliseconds();
 }
 
+fn nowMsU32(io: Io) u32 {
+    const ms = nowMs(io);
+    return @truncate(@as(u64, @intCast(@max(ms, 0))));
+}
+
 // ---------------------------------------------------------------------------
 // Reverse TCP receiver (listener)
 // ---------------------------------------------------------------------------
@@ -1103,26 +1287,30 @@ const ReceiverWorkerCtx = struct {
     session: ReceivedSession,
     out_dir: Io.Dir,
     manifest: []const ManifestFile,
-    skip_bits: []const u8,
-    peer_idx: u32,
-    peer_count: u32,
-    done: []std.atomic.Value(bool),
+    queue: *WorkQueue,
     progress: *Progress,
     result: ?anyerror = null,
 };
 
 fn receiverWorker(ctx: *ReceiverWorkerCtx) void {
-    defer closeSession(&ctx.session);
     var writer = ChunkWriter{ .allocator = ctx.allocator, .io = ctx.session.link.io, .out_dir = ctx.out_dir, .files = ctx.manifest };
     defer writer.deinit();
-    receiveDataSession(ctx.allocator, ctx.session.ch, &writer, .{
-        .manifest_only = false,
-        .peer_idx = ctx.peer_idx,
-        .peer_count = ctx.peer_count,
-        .skip_bits = ctx.skip_bits,
-    }, ctx.manifest, ctx.done, ctx.progress) catch |err| {
+    var watch = WorkerWatch{ .io = ctx.session.link.io, .stream = ctx.session.link.stream };
+    watch.last_progress.store(nowMsU32(ctx.session.link.io), .release);
+    var watch_thread: ?std.Thread = null;
+    if (std.Thread.spawn(.{ .stack_size = watchdog_stack_size }, watchWorker, .{&watch})) |t| {
+        watch_thread = t;
+    } else |_| {}
+    var pending: [work_batch_size]u64 = undefined;
+    var pending_count: usize = 0;
+    receiveWorkSession(ctx.allocator, ctx.session.ch, &writer, ctx.manifest, ctx.queue, ctx.progress, &watch, pending[0..], &pending_count) catch |err| {
+        if (pending_count > 0) ctx.queue.requeue(pending[0..pending_count]);
         ctx.result = err;
     };
+    watch.done.store(true, .release);
+    if (watch_thread) |t| t.join();
+    ctx.session.ch.deinit();
+    releaseWorkerLink(ctx.session.link, &watch);
 }
 
 const handshake_timeout_ms: u64 = 15_000;
@@ -1173,8 +1361,6 @@ fn receiveBatch(allocator: std.mem.Allocator, io: Io, server: *Io.net.Server, to
     defer if (manifest_opt) |mf| freeManifestFiles(allocator, mf);
     var done_opt: ?[]std.atomic.Value(bool) = null;
     defer if (done_opt) |d| allocator.free(d);
-    var skip_opt: ?[]u8 = null;
-    defer if (skip_opt) |s| allocator.free(s);
     var progress_opt: ?*Progress = null;
     defer if (progress_opt) |p| {
         p.finish();
@@ -1243,8 +1429,8 @@ fn receiveBatch(allocator: std.mem.Allocator, io: Io, server: *Io.net.Server, to
 
     const mf = manifest_opt.?;
     const done = done_opt.?;
-    const skip = try buildSkipBitmap(allocator, done);
-    skip_opt = skip;
+    var queue = try WorkQueue.init(allocator, done);
+    defer queue.deinit();
 
     var total_bytes: u64 = 0;
     for (mf) |f| total_bytes += f.size;
@@ -1277,10 +1463,7 @@ fn receiveBatch(allocator: std.mem.Allocator, io: Io, server: *Io.net.Server, to
             .session = sessions[idx],
             .out_dir = out_dir,
             .manifest = mf,
-            .skip_bits = skip,
-            .peer_idx = @intCast(idx),
-            .peer_count = opts.connections,
-            .done = done,
+            .queue = &queue,
             .progress = progress,
             .result = null,
         };
@@ -1296,6 +1479,7 @@ fn receiveBatch(allocator: std.mem.Allocator, io: Io, server: *Io.net.Server, to
     for (threads) |maybe| {
         if (maybe) |t| t.join();
     }
+    progress.finish();
     var first_err: ?anyerror = null;
     for (ctxs) |ctx| {
         if (ctx.result) |err| {
@@ -1303,8 +1487,10 @@ fn receiveBatch(allocator: std.mem.Allocator, io: Io, server: *Io.net.Server, to
             if (first_err == null) first_err = err;
         }
     }
-    if (first_err) |err| return err;
-    progress.finish();
+    if (!queue.allDone()) {
+        if (first_err) |err| return err;
+        return error.IncompleteTransfer;
+    }
     try finalizeParts(allocator, io, out_dir, mf, done);
 }
 
@@ -1560,13 +1746,24 @@ const SenderWorkerCtx = struct {
     link: *Link,
     token: [token_len]u8,
     files: []const FileEntry,
+    state: *SendState,
     result: ?anyerror = null,
 };
 
 fn senderWorker(ctx: *SenderWorkerCtx) void {
-    serveOne(ctx.allocator, ctx.link, ctx.token, ctx.files) catch |err| {
+    var watch = WorkerWatch{ .io = ctx.link.io, .stream = ctx.link.stream };
+    watch.last_progress.store(nowMsU32(ctx.link.io), .release);
+    watch.active.store(true, .release);
+    var watch_thread: ?std.Thread = null;
+    if (std.Thread.spawn(.{ .stack_size = watchdog_stack_size }, watchWorker, .{&watch})) |t| {
+        watch_thread = t;
+    } else |_| {}
+    serveOne(ctx.allocator, ctx.link, ctx.token, ctx.files, ctx.state, &watch) catch |err| {
         ctx.result = err;
     };
+    watch.done.store(true, .release);
+    if (watch_thread) |t| t.join();
+    releaseWorkerLink(ctx.link, &watch);
 }
 
 fn connectHost(io: Io, host: []const u8, port: u16) !Io.net.Stream {
@@ -1599,6 +1796,7 @@ fn runSend(arena: std.mem.Allocator, allocator: std.mem.Allocator, io: Io, ticke
         streams[i] = try connectHost(io, ticket.host, ticket.port);
     }
 
+    var send_state = SendState{};
     const ctxs = try allocator.alloc(SenderWorkerCtx, n);
     defer allocator.free(ctxs);
     const threads = try allocator.alloc(?std.Thread, n);
@@ -1616,7 +1814,7 @@ fn runSend(arena: std.mem.Allocator, allocator: std.mem.Allocator, io: Io, ticke
         streams[idx] = null;
         made = idx + 1;
         threads[idx] = null;
-        ctx.* = .{ .allocator = allocator, .link = link, .token = ticket.token, .files = got.files, .result = null };
+        ctx.* = .{ .allocator = allocator, .link = link, .token = ticket.token, .files = got.files, .state = &send_state, .result = null };
     }
     // From here every link is owned by its context/worker.
     for (ctxs, 0..) |*ctx, idx| {
@@ -1628,6 +1826,13 @@ fn runSend(arena: std.mem.Allocator, allocator: std.mem.Allocator, io: Io, ticke
     }
     for (threads) |maybe| {
         if (maybe) |t| t.join();
+    }
+    if (send_state.receiver_finished.load(.acquire)) {
+        for (ctxs) |ctx| {
+            if (ctx.result) |err| warn("released slow connection: {s}\n", .{@errorName(err)});
+        }
+        warn("transfer complete\n", .{});
+        return;
     }
     var first_err: ?anyerror = null;
     for (ctxs) |ctx| {
@@ -2025,6 +2230,42 @@ test "pin ids and local address scoring" {
     try std.testing.expectEqual(@as(u8, 0), ipv4Score(.{ 192, 168, 1, 2 }, false));
     try std.testing.expectEqual(@as(u8, 1), ipv4Score(.{ 192, 168, 1, 2 }, true));
     try std.testing.expectEqual(@as(u8, 0), ipv4Score(.{ 127, 0, 0, 1 }, true));
+}
+
+test "work batches reenqueue unfinished chunks" {
+    const a = std.testing.allocator;
+    const msg = try encodeWorkBatch(a, &.{ 0, 42 });
+    defer a.free(msg);
+    try std.testing.expectEqual(@as(usize, 2 + 4 + 16), msg.len);
+    try std.testing.expectEqual(request_version, msg[0]);
+    try std.testing.expectEqual(request_kind_work, msg[1]);
+    try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, msg[2..6], .big));
+    try std.testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, msg[6..14], .big));
+    try std.testing.expectEqual(@as(u64, 42), std.mem.readInt(u64, msg[14..22], .big));
+    try std.testing.expectError(error.InvalidRequest, encodeWorkBatch(a, &.{}));
+
+    var done = [_]std.atomic.Value(bool){
+        std.atomic.Value(bool).init(false),
+        std.atomic.Value(bool).init(true),
+        std.atomic.Value(bool).init(false),
+        std.atomic.Value(bool).init(false),
+    };
+    var queue = try WorkQueue.init(a, done[0..]);
+    defer queue.deinit();
+    var batch: [work_batch_size]u64 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), queue.takeBatch(&batch));
+    try std.testing.expectEqualSlices(u64, &.{ 0, 2, 3 }, batch[0..3]);
+    try std.testing.expect(!queue.allDone());
+    queue.requeue(&.{ 0, 3 });
+    _ = done[0].swap(true, .acq_rel);
+    _ = queue.completed.fetchAdd(1, .acq_rel);
+    try std.testing.expectEqual(@as(usize, 1), queue.takeBatch(&batch));
+    try std.testing.expectEqual(@as(u64, 3), batch[0]);
+    _ = done[2].swap(true, .acq_rel);
+    _ = queue.completed.fetchAdd(1, .acq_rel);
+    _ = done[3].swap(true, .acq_rel);
+    _ = queue.completed.fetchAdd(1, .acq_rel);
+    try std.testing.expect(queue.allDone());
 }
 
 test "manifest, chunk mapping, and bitmap request round trip" {
