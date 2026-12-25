@@ -283,13 +283,32 @@ pub const Session = struct {
 
     fn pump(self: *Session, wait_ms: u64) !void {
         const deadline = udp.nowMs(self.io) + @as(i64, @intCast(wait_ms));
-        while (udp.nowMs(self.io) < deadline) {
-            const remaining = @max(@as(i64, 1), deadline - udp.nowMs(self.io));
-            const idle_wait = if (self.ack_pending > 0) @min(remaining, 2) else remaining;
-            const msg = self.u.recvTimeout(&self.recv_buf, @intCast(idle_wait)) catch |err| switch (err) {
-                error.Timeout => break,
-                else => return err,
-            };
+        var got_any = false;
+        var current: ?udp.Message = null;
+        while (true) {
+            if (current == null) {
+                if (got_any) {
+                    current = self.u.recvNow(&self.recv_buf) catch |err| switch (err) {
+                        error.WouldBlock => break,
+                        else => return err,
+                    };
+                } else {
+                    while (udp.nowMs(self.io) < deadline) {
+                        const remaining = @max(@as(i64, 1), deadline - udp.nowMs(self.io));
+                        if (self.u.recvTimeout(&self.recv_buf, @intCast(remaining))) |m| {
+                            current = m;
+                            break;
+                        } else |err| switch (err) {
+                            error.Timeout => break,
+                            else => return err,
+                        }
+                    }
+                    if (current == null) break;
+                }
+            }
+            const msg = current.?;
+            current = null;
+            got_any = true;
             var wire: []const u8 = msg.data;
             if (self.relay_addr != null) {
                 const rp = relay.parsePacket(msg.data) orelse continue;

@@ -167,4 +167,24 @@ pub const Udp = struct {
         }
         return error.Timeout;
     }
+
+    /// Non-blocking receive: returns error.WouldBlock when the queue is empty.
+    pub fn recvNow(self: Udp, buf: []u8) !Message {
+        if (builtin.os.tag == .windows) {
+            var from: SockAddrIn = undefined;
+            var from_len: c_int = @sizeOf(SockAddrIn);
+            const n = ws2.recvfrom(self.sock, buf.ptr, @intCast(buf.len), 0, &from, &from_len);
+            if (n < 0) {
+                const err = ws2.WSAGetLastError();
+                if (err == 10035 or err == 10054) return error.WouldBlock; // WSAEWOULDBLOCK / stale ICMP reset
+                return error.ReceiveFailed;
+            }
+            return .{ .from = ip4(from.addr, @byteSwap(from.port)), .data = buf[0..@intCast(n)] };
+        }
+        const msg = self.sock.receive(self.io, buf) catch |err| {
+            if (err == error.WouldBlock) return error.WouldBlock;
+            return err;
+        };
+        return .{ .from = msg.from, .data = msg.data };
+    }
 };
