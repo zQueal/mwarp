@@ -56,7 +56,9 @@ The sender resolves a hostname in the hash using Zig's `HostName.connect` (happy
 
 ## Folder structure
 
-File arguments land directly in the receiver's output directory (`file.zip` → `./file.zip`). Directory arguments preserve the folder itself and everything inside it (`mwarp send <hash> photos/` → `./photos/...`, including subdirectories). Multiple files and directories can be mixed in one command. `mwarp send <hash> .` sends the current directory's contents directly into the receiver's output directory.
+`--out` is optional. Without it, files land relative to the directory where `mwarp receive` was run. `--out DIR` only changes that base directory.
+
+Sender arguments keep their names and relative locations. A relative file argument `sub/report.pdf` arrives as `<receive-cwd>/sub/report.pdf`, with parent directories created automatically. Relative directory arguments preserve their folder path and everything inside them (`mwarp send <hash> data/photos/` → `<receive-cwd>/data/photos/...`, including subdirectories). Absolute arguments contribute only their basename. Multiple files and directories can be mixed in one command. `mwarp send <hash> .` sends the current directory's contents directly into the receiver's output directory.
 
 Empty files are supported. Duplicate output relative paths are rejected.
 

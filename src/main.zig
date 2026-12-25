@@ -588,6 +588,31 @@ fn trimTrailingSep(path: []const u8) []const u8 {
     return path[0..end];
 }
 
+/// Relative arguments keep their normalized path below the sender's working
+/// directory, so `sub/file.txt` arrives as `sub/file.txt`. Absolute arguments
+/// contribute only their basename. `.` (directory) means "contents only".
+fn sendRelPath(allocator: std.mem.Allocator, clean: []const u8, allow_dot: bool) ![]u8 {
+    if (std.fs.path.isAbsolute(clean)) {
+        const base = std.fs.path.basename(clean);
+        if (base.len == 0) return error.InvalidPath;
+        return try posixRel(allocator, base);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var parts = std.mem.tokenizeAny(u8, clean, "/\\");
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..") or std.mem.indexOfScalar(u8, part, ':') != null) return error.InvalidPath;
+        if (out.items.len > 0) try out.append(allocator, '/');
+        try out.appendSlice(allocator, part);
+    }
+    if (out.items.len == 0) {
+        if (!allow_dot) return error.InvalidPath;
+        return try allocator.dupe(u8, "");
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
 fn collectFiles(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !struct { files: []FileEntry, total: u64 } {
     var files: std.ArrayList(FileEntry) = .empty;
     var total: u64 = 0;
@@ -598,14 +623,15 @@ fn collectFiles(allocator: std.mem.Allocator, io: Io, args: []const []const u8) 
         switch (st.kind) {
             .file => {
                 try files.append(allocator, .{
-                    .rel = try posixRel(allocator, std.fs.path.basename(clean)),
+                    .rel = try sendRelPath(allocator, clean, false),
                     .path = clean,
                     .size = st.size,
                 });
                 total = std.math.add(u64, total, st.size) catch return error.TransferTooLarge;
             },
             .directory => {
-                const prefix = if (std.mem.eql(u8, clean, ".")) null else std.fs.path.basename(clean);
+                const rel = try sendRelPath(allocator, clean, true);
+                const prefix: ?[]const u8 = if (rel.len == 0) null else rel;
                 const got = try walkDir(allocator, io, clean, prefix);
                 try files.appendSlice(allocator, got.files);
                 total = std.math.add(u64, total, got.total) catch return error.TransferTooLarge;
@@ -1678,6 +1704,26 @@ test "safe relative paths" {
     try std.testing.expect(!safeRelPath("..\\escape"));
     try std.testing.expect(!safeRelPath("/abs"));
     try std.testing.expect(!safeRelPath("a\x00b"));
+}
+
+test "sender relative paths are normalized and preserved" {
+    const a = std.testing.allocator;
+    const p1 = try sendRelPath(a, "foo/bar.txt", false);
+    defer a.free(p1);
+    try std.testing.expectEqualStrings("foo/bar.txt", p1);
+    const p2 = try sendRelPath(a, "./foo/./bar.txt", false);
+    defer a.free(p2);
+    try std.testing.expectEqualStrings("foo/bar.txt", p2);
+    const p3 = try sendRelPath(a, "sub\\dir\\file.bin", false);
+    defer a.free(p3);
+    try std.testing.expectEqualStrings("sub/dir/file.bin", p3);
+    const p4 = try sendRelPath(a, ".", true);
+    defer a.free(p4);
+    try std.testing.expectEqualStrings("", p4);
+    try std.testing.expectError(error.InvalidPath, sendRelPath(a, ".", false));
+    try std.testing.expectError(error.InvalidPath, sendRelPath(a, "../escape", false));
+    try std.testing.expectError(error.InvalidPath, sendRelPath(a, "a/../b", false));
+    try std.testing.expectError(error.InvalidPath, sendRelPath(a, "a:b", false));
 }
 
 test "manifest, chunk mapping, and bitmap request round trip" {
